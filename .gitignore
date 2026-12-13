@@ -14,12 +14,13 @@
 /firmware/**/dependencies.lock
 /releases/
 /desk-companion/release/
-/desk-companion/dist/aibox-agent.exe
 /desk-companion/dist/fonts/*.bin
 *.zip
 *.bin
 *.elf
 *.map
+*.exe
+!/desk-companion/dist/aibox-agent.exe
 
 # 3. 临时中间素材、原图生成工作区与测试截图缓存
 /desk-companion/pet-pack-v2/
