@@ -1196,13 +1196,13 @@ static void ui_show_ai_event(const desk_ai_event_t *ev)
             lv_obj_remove_flag(s_health_modal, LV_OBJ_FLAG_SCROLLABLE);
 
             s_nanim_img = lv_image_create(s_health_modal);
-            lv_obj_align(s_nanim_img, LV_ALIGN_TOP_MID, 0, land ? 8 : 42);
+            lv_obj_align(s_nanim_img, LV_ALIGN_TOP_MID, 0, land ? 2 : 48);
             notify_anim_show_frame(0);
 
             /* 底部通知气泡条 */
             lv_obj_t *pill = lv_obj_create(s_health_modal);
-            lv_obj_set_size(pill, LV_SIZE_CONTENT, 32);
-            lv_obj_align(pill, LV_ALIGN_BOTTOM_MID, 0, -10);
+            lv_obj_set_size(pill, LV_SIZE_CONTENT, 28);
+            lv_obj_align(pill, LV_ALIGN_BOTTOM_MID, 0, -5);
             lv_obj_set_style_bg_color(pill, lv_color_hex(c_bot), 0);
             lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(pill, 0, 0);
@@ -1410,6 +1410,30 @@ void ui_set_rotation(int deg)
         ui_launch_app(cur_idx);
     } else {
         home_bar_update();
+    }
+
+    /* 若当前正在显示通知弹窗（文字/闪烁/动画），同步自适应新横竖屏尺寸并置顶 */
+    if (s_health_modal) {
+        bool land = ui_is_landscape();
+        lv_obj_set_size(s_health_modal, s_cur_w, s_cur_h);
+        lv_obj_align(s_health_modal, LV_ALIGN_TOP_LEFT, 0, 0);
+        if (s_nanim_img) {
+            lv_obj_align(s_nanim_img, LV_ALIGN_TOP_MID, 0, land ? 2 : 48);
+        } else if (s_flash_card) {
+            lv_obj_set_size(s_flash_card, land ? 268 : 208, land ? 168 : 196);
+            lv_obj_center(s_flash_card);
+        } else if (lv_obj_get_child_count(s_health_modal) > 0) {
+            lv_obj_t *card = lv_obj_get_child(s_health_modal, 0);
+            if (card) {
+                lv_obj_set_size(card, land ? 268 : 212, land ? 186 : 214);
+                lv_obj_center(card);
+            }
+        }
+        lv_obj_move_foreground(s_health_modal);
+    }
+    if (s_ai_pill) {
+        lv_obj_align(s_ai_pill, LV_ALIGN_TOP_MID, 0, 6);
+        lv_obj_move_foreground(s_ai_pill);
     }
 
     lv_obj_invalidate(lv_screen_active());

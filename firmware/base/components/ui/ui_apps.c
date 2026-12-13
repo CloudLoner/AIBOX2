@@ -1480,10 +1480,35 @@ static bool rle565_decode(const uint8_t *src, size_t src_len, uint16_t *dst, siz
     return di == dst_pixels;
 }
 
+/* APF2 解码：帧首 512B 为 256 色 RGB565 调色板，后续为 PackBits RLE8 索引流（体积缩减 3 倍） */
+static bool rle8_pal_decode(const uint8_t *src, size_t src_len, uint16_t *dst, size_t dst_pixels)
+{
+    if (src_len < 512) return false;
+    uint16_t pal[256];
+    for (int i = 0; i < 256; ++i) {
+        pal[i] = (uint16_t)src[i * 2] | ((uint16_t)src[i * 2 + 1] << 8);
+    }
+    size_t si = 512, di = 0;
+    while (si < src_len && di < dst_pixels) {
+        uint8_t ctrl = src[si++];
+        if (ctrl & 0x80) {
+            size_t run = (size_t)(ctrl & 0x7F) + 1;
+            if (si >= src_len) return false;
+            uint16_t px = pal[src[si++]];
+            while (run-- && di < dst_pixels) dst[di++] = px;
+        } else {
+            size_t cnt = (size_t)(ctrl & 0x7F) + 1;
+            if (si + cnt > src_len) return false;
+            while (cnt-- && di < dst_pixels) dst[di++] = pal[src[si++]];
+        }
+    }
+    return di == dst_pixels;
+}
+
 static bool apf_verify_buffer(const uint8_t *buf, size_t len)
 {
     if (!buf || len < 12) return false;
-    if (buf[0] != 'A' || buf[1] != 'P' || buf[2] != 'F' || buf[3] != '1') return false;
+    if (buf[0] != 'A' || buf[1] != 'P' || buf[2] != 'F' || (buf[3] != '1' && buf[3] != '2')) return false;
     uint16_t w = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
     uint16_t h = (uint16_t)buf[6] | ((uint16_t)buf[7] << 8);
     uint16_t fcnt = (uint16_t)buf[8] | ((uint16_t)buf[9] << 8);
@@ -1625,7 +1650,8 @@ static bool pet_load_slot_anim(int slot)
         if (fp) {
             uint8_t hdr[12];
             if (fread(hdr, 1, 12, fp) == 12 &&
-                hdr[0] == 'A' && hdr[1] == 'P' && hdr[2] == 'F' && hdr[3] == '1') {
+                hdr[0] == 'A' && hdr[1] == 'P' && hdr[2] == 'F' && (hdr[3] == '1' || hdr[3] == '2')) {
+                bool is_apf2 = (hdr[3] == '2');
                 uint16_t w = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
                 uint16_t h = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
                 uint16_t fcnt = (uint16_t)hdr[8] | ((uint16_t)hdr[9] << 8);
@@ -1640,10 +1666,10 @@ static bool pet_load_slot_anim(int slot)
                         if (flen == 0 || flen > PET_SPRITE_BYTES * 2) { all_ok = false; break; }
                         uint8_t *tmp = heap_caps_malloc(flen, MALLOC_CAP_SPIRAM);
                         if (!tmp) { all_ok = false; break; }
+                        uint16_t *dst_f = s_anim_buf + (size_t)f * (PET_SPRITE_W * PET_SPRITE_H);
                         bool ok = (fread(tmp, 1, flen, fp) == flen) &&
-                                  rle565_decode(tmp, flen,
-                                                s_anim_buf + (size_t)f * (PET_SPRITE_W * PET_SPRITE_H),
-                                                PET_SPRITE_W * PET_SPRITE_H);
+                                  (is_apf2 ? rle8_pal_decode(tmp, flen, dst_f, PET_SPRITE_W * PET_SPRITE_H)
+                                           : rle565_decode(tmp, flen, dst_f, PET_SPRITE_W * PET_SPRITE_H));
                         heap_caps_free(tmp);
                         if (!ok) { all_ok = false; break; }
                         s_anim_delay[f] = (dms >= 50 && dms <= 2000) ? dms : 100;
@@ -1759,7 +1785,7 @@ static void pet_anim_cb(lv_timer_t *t)
     if (s_notify_anim_active) return;
     s_pet_tick++;
 
-    /* 1. 每 250ms 检测一次重力感应摇一摇 */
+    /* 1. 每 250ms 检测一次重力感应摇一摇（仅检测真实剧烈晃动，避免 90° 横竖屏旋转误触发眩晕） */
     if ((s_pet_tick % 5) == 0 && board_imu_ready()) {
         int16_t ax = 0, ay = 0, az = 0;
         if (board_imu_read_xyz(&ax, &ay, &az)) {
@@ -1767,7 +1793,10 @@ static void pet_anim_cb(lv_timer_t *t)
                 int dx = ax - s_pet_ax; if (dx < 0) dx = -dx;
                 int dy = ay - s_pet_ay; if (dy < 0) dy = -dy;
                 int dz = az - s_pet_az; if (dz < 0) dz = -dz;
-                if (dx + dy + dz > 750) s_pet_dizzy_t = 70; /* 3.5 秒 */
+                /* 静态旋转总重力模长约 1000mg 不变；真正摇晃时合加速度会显著偏离 1g */
+                int32_t mag2 = (int32_t)ax * ax + (int32_t)ay * ay + (int32_t)az * az;
+                bool linear_jerk = (mag2 > 2250000L || mag2 < 360000L); /* >1.5g 或 <0.6g */
+                if ((dx + dy + dz > 900) && linear_jerk) s_pet_dizzy_t = 70; /* 3.5 秒 */
             }
             s_pet_ax = ax; s_pet_ay = ay; s_pet_az = az;
             s_pet_imu_init = true;
@@ -1836,7 +1865,7 @@ static void pet_anim_cb(lv_timer_t *t)
     } else if (mood == PET_HAPPY || mood == PET_OFFWORK || mood == PET_AI) {
         oy = (bt & 1) ? -5 : 2;
     }
-    if (s_pet_img) lv_obj_align(s_pet_img, LV_ALIGN_TOP_MID, ox, (ui_is_landscape() ? 2 : 34) + oy);
+    if (s_pet_img) lv_obj_align(s_pet_img, LV_ALIGN_TOP_MID, ox, (ui_is_landscape() ? 0 : 44) + oy);
 
     char say[48];
     const char *tag = "发呆中";
@@ -1889,6 +1918,7 @@ static lv_obj_t *pet_app_create(lv_obj_t *parent)
     s_pet_tick = 0;
     s_pet_cur_slot = -1;
     s_pet_imu_init = false;
+    s_pet_dizzy_t = 0;
 
     lv_obj_t *root = lv_obj_create(parent);
     lv_obj_set_size(root, lv_pct(100), lv_pct(100));
@@ -1899,8 +1929,8 @@ static lv_obj_t *pet_app_create(lv_obj_t *parent)
     lv_obj_set_flex_align(root, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 全屏纯净白大画布：去掉顶部标题和状态栏，宠物铺满屏幕 + 底部气泡说话 */
-    lv_obj_t *card = glass_card(root, lv_pct(100), land ? 206 : 286, 20, LV_OPA_COVER);
+    /* 全屏纯净白大画布：去掉顶部标题和状态栏，宠物铺满屏幕 + 底部紧凑气泡说话 */
+    lv_obj_t *card = glass_card(root, lv_pct(100), land ? 214 : 292, 20, LV_OPA_COVER);
     lv_obj_set_style_pad_all(card, 0, 0);
 
     s_pet_stage = lv_obj_create(card);
@@ -1911,14 +1941,14 @@ static lv_obj_t *pet_app_create(lv_obj_t *parent)
     lv_obj_remove_flag(s_pet_stage, LV_OBJ_FLAG_SCROLLABLE);
 
     s_pet_img = lv_image_create(s_pet_stage);
-    lv_obj_align(s_pet_img, LV_ALIGN_TOP_MID, 0, land ? 2 : 34);
+    lv_obj_align(s_pet_img, LV_ALIGN_TOP_MID, 0, land ? 0 : 44);
 
-    /* 底部浮层对话气泡（不抢宠物视觉面积） */
-    lv_obj_t *sp = make_pill(card, 24, LV_OPA_90);
+    /* 底部浮层对话气泡（贴底不遮挡大尺寸人物） */
+    lv_obj_t *sp = make_pill(card, 22, LV_OPA_90);
     lv_obj_set_style_bg_color(sp, lv_color_hex(0xF1F5F9), 0);
     lv_obj_set_style_border_color(sp, lv_color_hex(0xE2E8F0), 0);
     lv_obj_set_style_border_width(sp, 1, 0);
-    lv_obj_align(sp, LV_ALIGN_BOTTOM_MID, 0, -5);
+    lv_obj_align(sp, LV_ALIGN_BOTTOM_MID, 0, -2);
 
     s_pet_dot = color_dot(sp, 7, COL_BLUE);
     s_pet_say = lv_label_create(sp);

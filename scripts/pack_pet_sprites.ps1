@@ -28,7 +28,7 @@ $specs = @(
 )
 
 $W = 220
-$H = 176
+$H = 192
 
 foreach ($sp in $specs) {
     $idx = $sp[0]; $name = $sp[1]; $srcPath = $sp[2]

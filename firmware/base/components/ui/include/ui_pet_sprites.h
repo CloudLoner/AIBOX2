@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define PET_SPRITE_W           220
-#define PET_SPRITE_H           176
+#define PET_SPRITE_H           192
 #define PET_SPRITE_CNT         12   /* 内置奶白布丁猫 12 组精绘表情 */
 #define PET_STATE_CNT          7    /* 7 大宠物工作联动状态 */
 #define PET_VARIANTS_PER_STATE 8    /* 每个宠物状态最多支持 8 套表情轮换 */
