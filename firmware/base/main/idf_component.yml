@@ -1,0 +1,3 @@
+# 本工程不依赖组件注册表（国内网络常不可达），全部依赖内置在 components/ 下
+dependencies:
+  idf: ">=5.3"

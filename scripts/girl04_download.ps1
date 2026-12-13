@@ -1,0 +1,61 @@
+$dir = "D:\Workspace\AIBOX\desk-companion\pet-pack-v2\girl04\src"
+$urls = @{
+  "coding_6.png"="https://aka.doubaocdn.com/s/vbP921YUOr";
+  "coding_7.png"="https://aka.doubaocdn.com/s/BifecBmak3";
+  "coding_8.png"="https://aka.doubaocdn.com/s/Qh9qKNw0Pf";
+  "idle_6.png"="https://aka.doubaocdn.com/s/VJwsive8F5";
+  "idle_7.png"="https://aka.doubaocdn.com/s/3oHgkSXSDg";
+  "idle_8.png"="https://aka.doubaocdn.com/s/CWgdAN9x5L";
+  "hot_4.png"="https://aka.doubaocdn.com/s/VRBllnpmlZ";
+  "hot_5.png"="https://aka.doubaocdn.com/s/p4kYVOLvTY";
+  "hot_6.png"="https://aka.doubaocdn.com/s/jhERmIfoXS";
+  "hot_7.png"="https://aka.doubaocdn.com/s/yBzMnufJbg";
+  "hot_8.png"="https://aka.doubaocdn.com/s/zxIxZBEBJd";
+  "ai_4.png"="https://aka.doubaocdn.com/s/wG2CIEK7Om";
+  "ai_5.png"="https://aka.doubaocdn.com/s/Ixy1PJehUX";
+  "ai_6.png"="https://aka.doubaocdn.com/s/em9T635ebj";
+  "ai_7.png"="https://aka.doubaocdn.com/s/fe2PRDDd6N";
+  "ai_8.png"="https://aka.doubaocdn.com/s/B0fI9OU6bC";
+  "offwork_5.png"="https://aka.doubaocdn.com/s/OpUsLukxxf";
+  "offwork_6.png"="https://aka.doubaocdn.com/s/kAZpVeN2PS";
+  "offwork_7.png"="https://aka.doubaocdn.com/s/fFNZ5YFF4Q";
+  "offwork_8.png"="https://aka.doubaocdn.com/s/1GMQSjQEek";
+  "happy_5.png"="https://aka.doubaocdn.com/s/Lsgsiulvep";
+  "happy_6.png"="https://aka.doubaocdn.com/s/EwYMFTkBYn";
+  "happy_7.png"="https://aka.doubaocdn.com/s/M3kKRonUim";
+  "happy_8.png"="https://aka.doubaocdn.com/s/zV95jS41zJ";
+  "dizzy_4.png"="https://aka.doubaocdn.com/s/7vGT6VWl53";
+  "dizzy_5.png"="https://aka.doubaocdn.com/s/qI9HXcic5x";
+  "dizzy_6.png"="https://aka.doubaocdn.com/s/4dg5UfPsVw";
+  "dizzy_7.png"="https://aka.doubaocdn.com/s/UYtapqyqaL";
+  "dizzy_8.png"="https://aka.doubaocdn.com/s/hVggFrCT8V";
+  "call_3.png"="https://aka.doubaocdn.com/s/SIOjklyXTM";
+  "call_4.png"="https://aka.doubaocdn.com/s/CEruzPqZIj";
+  "confirm_2.png"="https://aka.doubaocdn.com/s/7X14OVrp6a";
+  "confirm_3.png"="https://aka.doubaocdn.com/s/XnFFYINucU";
+  "confirm_4.png"="https://aka.doubaocdn.com/s/djNsPvTDyT";
+  "success_2.png"="https://aka.doubaocdn.com/s/YSVmm4eINw";
+  "success_3.png"="https://aka.doubaocdn.com/s/g1PNPihuUv";
+  "success_4.png"="https://aka.doubaocdn.com/s/3nCefD17WC";
+  "alert_3.png"="https://aka.doubaocdn.com/s/G9s0BOQVW3";
+  "alert_4.png"="https://aka.doubaocdn.com/s/bGSYfpjApc";
+  "water_3.png"="https://aka.doubaocdn.com/s/4oJiT3B96W";
+  "water_4.png"="https://aka.doubaocdn.com/s/oFBDVwOpAX";
+  "rest_4.png"="https://aka.doubaocdn.com/s/dUMWUF8u45";
+  "delivery_2.png"="https://aka.doubaocdn.com/s/dhYPU9Ka8F";
+  "delivery_3.png"="https://aka.doubaocdn.com/s/f7UIzrCpKp";
+  "delivery_4.png"="https://aka.doubaocdn.com/s/OQaUDndwzG";
+  "message_2.png"="https://aka.doubaocdn.com/s/GWAuvO5fiS";
+  "message_3.png"="https://aka.doubaocdn.com/s/GbRJSuvqsJ";
+  "message_4.png"="https://aka.doubaocdn.com/s/BwzmAKy8FO";
+  "build_2.png"="https://aka.doubaocdn.com/s/9Xx2OiV8j6";
+  "build_3.png"="https://aka.doubaocdn.com/s/1wgUBOAA4P";
+  "build_4.png"="https://aka.doubaocdn.com/s/lPYPzpr3g2";
+  "celebrate_3.png"="https://aka.doubaocdn.com/s/7hKCrVzffj";
+  "celebrate_4.png"="https://aka.doubaocdn.com/s/Nyiiy2V3fm";
+}
+foreach ($k in $urls.Keys) {
+  $out = Join-Path $dir $k
+  if (-not (Test-Path $out)) { Invoke-WebRequest -Uri $urls[$k] -OutFile $out }
+}
+(Get-ChildItem $dir -Filter *.png).Count

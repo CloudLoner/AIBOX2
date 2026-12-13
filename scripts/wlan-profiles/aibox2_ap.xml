@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>AIBOX2-CBB0</name>
+  <SSIDConfig>
+    <SSID>
+      <name>AIBOX2-CBB0</name>
+    </SSID>
+  </SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>manual</connectionMode>
+  <MSM>
+    <security>
+      <authEncryption>
+        <authentication>open</authentication>
+        <encryption>none</encryption>
+      </authEncryption>
+    </security>
+  </MSM>
+</WLANProfile>

@@ -1,0 +1,43 @@
+# ============================================================
+# AIBOX Desk Companion — Git 忽略规则（只提交源码/脚本/文档/动图）
+# 新电脑 clone 后运行 scripts/setup_dev.ps1 自动恢复所有依赖
+# ============================================================
+
+# 1. 大型本地工具链、第三方库与原厂参考 SDK（通过 setup_dev.ps1 自动拉取）
+/deps/
+/vendor/
+/firmware/base/components/lvgl/
+
+# 2. 固件与 PC 伴侣编译输出
+**/build/
+/firmware/**/sdkconfig.old
+/firmware/**/dependencies.lock
+/releases/
+/desk-companion/release/
+/desk-companion/dist/aibox-agent.exe
+/desk-companion/dist/fonts/*.bin
+*.zip
+*.bin
+*.elf
+*.map
+
+# 3. 临时中间素材、原图生成工作区与测试截图缓存
+/desk-companion/pet-pack-v2/
+/desk-companion/dist/_character-candidates/
+/desk-companion/assets/pet_raw/
+/desk-companion/assets/pet_static_backup/
+/desk-companion/assets/screenshots/v2_2/cat_bug*.png
+/desk-companion/assets/screenshots/v2_2/verify_*.png
+/desk-companion/assets/screenshots/v2_2/pack04_audit.png
+/desk-companion/screenshot*.png
+
+# 4. Python / 编辑器 / 系统临时文件
+**/__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+.vscode/ipch/

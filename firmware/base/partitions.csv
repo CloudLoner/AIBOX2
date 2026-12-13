@@ -1,0 +1,10 @@
+# AIBOX 2 16MB 桌搭单固件大空间分区表（保留 nvs 原偏移不动，合并 factory+ota）
+# Name,     Type, SubType, Offset,   Size,     Flags
+nvs,        data, nvs,     0x9000,   0x6000,
+otadata,    data, ota,     0xF000,   0x2000,
+phy_init,   data, phy,     0x11000,  0x1000,
+factory,    app,  factory, 0x20000,  0x4E0000,
+storage,    data, fat,     0x500000, 0xB00000,
+# 校验：0x20000 + 0x4E0000 (4.875 MB) = 0x500000
+#       0x500000 + 0xB00000 (11 MB)   = 0x1000000 = 16 MB
+# 注意：nvs (0x9000, 24KB) 偏移与大小与旧分区表完全一致，Wi-Fi 与 UI 配置 100% 保留！
