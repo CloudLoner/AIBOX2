@@ -1,15 +1,24 @@
-#include "meeting_watcher.h"
+﻿#include "meeting_watcher.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
+#include <oleacc.h>
 
 #include <algorithm>
 #include <cctype>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
 namespace {
+
+/* 专用钩子线程：全系统 WinEvent 回调不再占用 UI 消息循环 */
+HANDLE g_hook_thread = nullptr;
+DWORD g_hook_tid = 0;
+
+DWORD WINAPI hook_thread_proc(LPVOID param);
 
 std::mutex g_mw_mtx;
 MeetingEventCallback g_mw_cb;
@@ -50,6 +59,18 @@ std::string get_exe_name_by_pid(DWORD pid) {
     return res;
 }
 
+/* pid -> exe 名缓存（仅在钩子线程使用）。避免每个窗口事件都 OpenProcess；TTL 兜底 PID 复用。 */
+std::string cached_exe_name(DWORD pid) {
+    static std::unordered_map<DWORD, std::pair<std::string, DWORD>> cache;
+    DWORD now = GetTickCount();
+    auto it = cache.find(pid);
+    if (it != cache.end() && (now - it->second.second) < 60000UL) return it->second.first;
+    if (cache.size() > 1024) cache.clear();
+    std::string exe = get_exe_name_by_pid(pid);
+    cache[pid] = {exe, now};
+    return exe;
+}
+
 /* 识别进程属于 Teams 还是飞书 */
 std::string classify_meeting_app(const std::string& exe_lower) {
     if (exe_lower == "ms-teams.exe" || exe_lower == "teams.exe" || exe_lower == "msteams.exe") {
@@ -87,25 +108,123 @@ void emit_event(const std::string& app, const std::string& kind, const std::stri
     cb(MeetingEvent{app, kind, title});
 }
 
+/* 读取窗口内所有文本（MSAA）。Teams 新版「xxx started the meeting」横幅标题只有 "Microsoft Teams"，正文要从控件树取 */
+void acc_collect(IAccessible* acc, int depth, int& budget, std::wstring& out) {
+    if (!acc || depth > 8 || budget <= 0) return;
+    --budget;
+    VARIANT self;
+    VariantInit(&self);
+    self.vt = VT_I4;
+    self.lVal = CHILDID_SELF;
+    BSTR name = nullptr;
+    if (SUCCEEDED(acc->get_accName(self, &name)) && name) {
+        out.append(name, SysStringLen(name));
+        out.push_back(L'\n');
+        SysFreeString(name);
+    }
+    long cnt = 0;
+    if (FAILED(acc->get_accChildCount(&cnt)) || cnt <= 0 || cnt > 64) return;
+    VARIANT kids[64];
+    long got = 0;
+    if (FAILED(AccessibleChildren(acc, 0, cnt, kids, &got))) return;
+    for (long i = 0; i < got; ++i) {
+        if (kids[i].vt == VT_DISPATCH && kids[i].pdispVal) {
+            IAccessible* child = nullptr;
+            if (SUCCEEDED(kids[i].pdispVal->QueryInterface(IID_IAccessible, reinterpret_cast<void**>(&child))) && child) {
+                acc_collect(child, depth + 1, budget, out);
+                child->Release();
+            }
+        } else if (kids[i].vt == VT_I4) {
+            BSTR cn = nullptr;
+            if (SUCCEEDED(acc->get_accName(kids[i], &cn)) && cn) {
+                out.append(cn, SysStringLen(cn));
+                out.push_back(L'\n');
+                SysFreeString(cn);
+            }
+        }
+        VariantClear(&kids[i]);
+    }
+}
+
+std::wstring uia_collect_text(HWND hwnd) {
+    std::wstring out;
+    IAccessible* root = nullptr;
+    if (SUCCEEDED(AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, IID_IAccessible, reinterpret_cast<void**>(&root))) && root) {
+        int budget = 200;
+        acc_collect(root, 0, budget, out);
+        root->Release();
+    }
+    return out;
+}
+
 void CALLBACK win_event_proc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
     if (!hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
     if (!IsWindowVisible(hwnd)) return;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    std::string exe = get_exe_name_by_pid(pid);
+    std::string exe = cached_exe_name(pid);
     if (exe.empty()) return;
+
+    /* 先按进程名做廉价过滤：与会议无关的进程不再读取窗口标题（跨进程 WM_GETTEXT 可能阻塞） */
+    std::string app = classify_meeting_app(exe);
+    bool is_toast_host = (exe == "shellexperiencehost.exe" || exe == "applicationframehost.exe");
+    if (app.empty() && !is_toast_host) return;
 
     wchar_t wtitle[256] = {0};
     int tlen = GetWindowTextW(hwnd, wtitle, ARRAYSIZE(wtitle));
+
+    /* Teams / 飞书 进程里的小型顶层窗口（弹出横幅）：标题不含会议关键词，读正文判断「会议已开始」 */
+    if (!app.empty() && GetAncestor(hwnd, GA_ROOT) == hwnd) {
+        RECT rc{};
+        GetWindowRect(hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        static DWORD last_scan = 0;
+        DWORD tick = GetTickCount();
+        if (w > 150 && h > 80 && w <= 800 && h <= 600 && tick - last_scan >= 800UL) {
+            last_scan = tick;
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            std::wstring body = uia_collect_text(hwnd);
+            /* Chromium 首次被读取时才构建无障碍树，需稍等后重读 */
+            for (int retry = 0; retry < 4 && body.find_first_not_of(L" \n") == std::wstring::npos; ++retry) {
+                Sleep(400);
+                body = uia_collect_text(hwnd);
+            }
+            if (hr == S_OK || hr == S_FALSE) CoUninitialize();
+            std::wstring low = to_lower_w(body);
+            static const wchar_t* kStartBody[] = {
+                L"started the meeting", L"started a meeting", L"is starting", L"开始了会议", L"开始会议",
+                L"会议已开始", L"发起了会议", L"发起了视频会议", L"started the call",
+                L"starts now", L"starting now", L"is about to start", L"会议开始", L"现在开始", L"已开始"
+            };
+            static const wchar_t* kInviteBody[] = {
+                L"starts in", L"will start", L"meeting reminder", L"minutes", L"分钟后", L"即将开始", L"会议提醒"
+            };
+            if (!contains_any_w(body, low, kStartBody, ARRAYSIZE(kStartBody)) &&
+                contains_any_w(body, low, kInviteBody, ARRAYSIZE(kInviteBody))) {
+                DWORD& last = (app == "Teams") ? g_last_invite_teams : g_last_invite_feishu;
+                if (last == 0 || (tick - last) >= 45000UL) {
+                    last = tick;
+                    emit_event(app, "invite", wide_to_utf8_mw(body.substr(0, body.find(L'\n', body.find(L'\n') + 1))));
+                }
+                return;
+            }
+            if (contains_any_w(body, low, kStartBody, ARRAYSIZE(kStartBody))) {
+                DWORD& last = (app == "Teams") ? g_last_start_teams : g_last_start_feishu;
+                if (last == 0 || (tick - last) >= 60000UL) {
+                    last = tick;
+                    emit_event(app, "start", wide_to_utf8_mw(body.substr(0, body.find(L'\n', body.find(L'\n') + 1))));
+                }
+                return;
+            }
+        }
+    }
     if (tlen <= 0) return;
     std::wstring wt(wtitle, tlen);
     std::wstring wt_low = to_lower_w(wt);
 
-    std::string app = classify_meeting_app(exe);
-
     /* 兼容 Windows 系统 Toast 通知窗口（如新版本 Teams/飞书 走系统通知） */
-    if (app.empty() && (exe == "shellexperiencehost.exe" || exe == "applicationframehost.exe")) {
+    if (app.empty()) {
         if (wt_low.find(L"teams") != std::wstring::npos) app = "Teams";
         else if (wt.find(L"飞书") != std::wstring::npos || wt_low.find(L"lark") != std::wstring::npos ||
                  wt_low.find(L"feishu") != std::wstring::npos) app = "飞书";
@@ -211,6 +330,24 @@ std::string detect_active_mic_meeting_app() {
     return found;
 }
 
+DWORD WINAPI hook_thread_proc(LPVOID param) {
+    HANDLE ready = static_cast<HANDLE>(param);
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* 先建立线程消息队列 */
+    HWINEVENTHOOK h_show = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, win_event_proc,
+                                           0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK h_name = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, win_event_proc,
+                                           0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    SetEvent(ready);
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (h_show) UnhookWinEvent(h_show);
+    if (h_name) UnhookWinEvent(h_name);
+    return 0;
+}
+
 } // namespace
 
 MeetingWatcher::~MeetingWatcher() {
@@ -224,21 +361,25 @@ bool MeetingWatcher::start_window_hook(MeetingEventCallback cb) {
         g_mw_cb = std::move(cb);
         g_mw_enabled = enabled_;
     }
-    hook_show_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, win_event_proc,
-                                 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    hook_name_ = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, win_event_proc,
-                                 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    return (hook_show_ != nullptr || hook_name_ != nullptr);
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready) return false;
+    g_hook_thread = CreateThread(nullptr, 0, hook_thread_proc, ready, 0, &g_hook_tid);
+    if (!g_hook_thread) {
+        CloseHandle(ready);
+        return false;
+    }
+    WaitForSingleObject(ready, 3000);
+    CloseHandle(ready);
+    return true;
 }
 
 void MeetingWatcher::stop_window_hook() {
-    if (hook_show_) {
-        UnhookWinEvent(static_cast<HWINEVENTHOOK>(hook_show_));
-        hook_show_ = nullptr;
-    }
-    if (hook_name_) {
-        UnhookWinEvent(static_cast<HWINEVENTHOOK>(hook_name_));
-        hook_name_ = nullptr;
+    if (g_hook_thread) {
+        PostThreadMessageW(g_hook_tid, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hook_thread, 2000);
+        CloseHandle(g_hook_thread);
+        g_hook_thread = nullptr;
+        g_hook_tid = 0;
     }
 }
 

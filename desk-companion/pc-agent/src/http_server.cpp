@@ -284,6 +284,17 @@ void LocalHttpServer::handle_client(uintptr_t sock) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
             "Content-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
         send(cs, resp, static_cast<int>(std::strlen(resp)), 0);
+    } else if (target.rfind("/vocab/", 0) == 0) {
+        std::string sub = target.substr(7);
+        auto q = sub.find('?');
+        std::string act = (q == std::string::npos) ? sub : sub.substr(0, q);
+        std::string arg = query_get(target, "n");
+        std::string j = pet_cb_ ? pet_cb_("vocab_" + act, arg) : "{\"ok\":false}";
+        std::ostringstream oss;
+        oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            << j.size() << "\r\nConnection: close\r\n\r\n" << j;
+        std::string resp = oss.str();
+        send(cs, resp.c_str(), static_cast<int>(resp.size()), 0);
     } else if (target.rfind("/pet/packs", 0) == 0) {
         std::string j = pet_cb_ ? pet_cb_("list", "") : "{\"packs\":[]}";
         std::ostringstream oss;

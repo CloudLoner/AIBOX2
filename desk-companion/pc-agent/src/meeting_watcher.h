@@ -15,7 +15,7 @@ public:
     MeetingWatcher() = default;
     ~MeetingWatcher();
 
-    /* 在主 UI 线程（消息循环线程）启动 SetWinEventHook，0% 轮询 CPU */
+    /* 在专用钩子线程启动 SetWinEventHook（独立消息循环，不占用 UI 线程），0% 轮询 CPU */
     bool start_window_hook(MeetingEventCallback cb);
     void stop_window_hook();
 
@@ -27,7 +27,5 @@ public:
 
 private:
     bool enabled_ = true;
-    void* hook_show_ = nullptr;
-    void* hook_name_ = nullptr;
     std::string active_mic_app_; /* 当前正在开会占用麦克风的应用: "" | "Teams" | "飞书" */
 };

@@ -40,5 +40,6 @@ private:
 
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     std::string current_port_;
+    std::string last_good_;
     std::string rx_buf_;
 };

@@ -1,133 +1,139 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dbt.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
 #include <atomic>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "app_state.h"
 #include "config.h"
+#include "core_logic.h"
+#include "calendar_watcher.h"
 #include "http_server.h"
 #include "meeting_watcher.h"
 #include "pet_importer.h"
 #include "serial_link.h"
 #include "sys_metrics.h"
+#include "ui_api.h"
 #include "weather_client.h"
 
-namespace {
-
 constexpr UINT WM_TRAYICON = WM_APP + 1;
+constexpr UINT WM_APP_STATUS = WM_APP + 2;
 constexpr UINT ID_TRAY_STATUS = 1001;
 constexpr UINT ID_TRAY_PAUSE = 1002;
-constexpr UINT ID_TRAY_SYNC_TIME = 1003;
-constexpr UINT ID_TRAY_RELOAD = 1004;
-constexpr UINT ID_TRAY_EXIT = 1005;
-constexpr UINT ID_TRAY_TEST_WATER = 1006;
-constexpr UINT ID_TRAY_TEST_SIT = 1007;
+constexpr UINT ID_TRAY_EXIT = CMD_EXIT;
 constexpr UINT ID_TRAY_SETTINGS = 1008;
-constexpr UINT ID_TRAY_PET_IMPORT = 1009;
-constexpr UINT ID_TRAY_PET_RESET = 1010;
-constexpr UINT ID_TRAY_PET_OPEN_DIR = 1011;
-constexpr UINT ID_TRAY_TEST_CARD  = 1012;
-constexpr UINT ID_TRAY_TEST_FLASH = 1013;
-constexpr UINT ID_TRAY_TEST_ANIM  = 1014;
-constexpr UINT ID_TRAY_OPEN_TEST  = 1015;
-constexpr UINT ID_TRAY_AUTOSTART  = 1016;
-constexpr UINT ID_TRAY_PACK_BASE  = 1100;
-constexpr UINT ID_TRAY_PACK_MAX  = 1131;
-
-/* 设置窗口控件 ID（Tab 0: 常规与健康设置，Tab 1: 通知测试页面） */
-constexpr int IDC_TAB_GENERAL  = 2000;
-constexpr int IDC_TAB_TEST     = 2001;
-constexpr int IDC_EDIT_WATER   = 2002;
-constexpr int IDC_CMB_W_STYLE  = 2003;
-constexpr int IDC_CMB_W_ANIM   = 2004;
-constexpr int IDC_EDIT_W_DUR   = 2016;
-constexpr int IDC_EDIT_SIT     = 2005;
-constexpr int IDC_CMB_S_STYLE  = 2006;
-constexpr int IDC_CMB_S_ANIM   = 2007;
-constexpr int IDC_EDIT_S_DUR   = 2017;
-constexpr int IDC_CHK_MEETING  = 2018;
-constexpr int IDC_CMB_MI_STYLE = 2019;
-constexpr int IDC_CMB_MI_ANIM  = 2020;
-constexpr int IDC_EDIT_MI_DUR  = 2021;
-constexpr int IDC_CHK_MI_STICK = 2022;
-constexpr int IDC_CMB_MS_STYLE = 2023;
-constexpr int IDC_CMB_MS_ANIM  = 2024;
-constexpr int IDC_EDIT_MS_DUR  = 2025;
-constexpr int IDC_BTN_TEST_MC  = 2026;
-constexpr int IDC_CHK_AUTOSTART = 2027;
-constexpr int IDC_EDIT_OFFWARN = 2008;
-constexpr int IDC_EDIT_OFFWORK = 2009;
-constexpr int IDC_EDIT_CITY    = 2010;
-constexpr int IDC_CHK_OFFLINE  = 2011;
-constexpr int IDC_BTN_TEST_W   = 2012;
-constexpr int IDC_BTN_TEST_S   = 2013;
-constexpr int IDC_BTN_SAVE     = 2014;
-constexpr int IDC_BTN_CANCEL   = 2015;
-
-/* 独立测试页面控件 ID */
-constexpr int IDC_T_CMB_STYLE  = 2101;
-constexpr int IDC_T_CMB_COLOR  = 2102;
-constexpr int IDC_T_CMB_ANIM   = 2103;
-constexpr int IDC_T_EDIT_TITLE = 2104;
-constexpr int IDC_T_EDIT_SUB   = 2105;
-constexpr int IDC_T_EDIT_DUR   = 2106;
-constexpr int IDC_T_CHK_STICKY = 2107;
-constexpr int IDC_T_BTN_SEND   = 2108;
-constexpr int IDC_T_BTN_CLEAR  = 2109;
-
-std::vector<HWND> g_tab0_ctrls;
-std::vector<HWND> g_tab1_ctrls;
-int g_settings_tab = 0;
-
-struct AnimChoice {
-    std::string value;
-    std::wstring label;
-};
-std::vector<AnimChoice> g_anim_choices;
-
-constexpr const char* kNotifyStyles[] = { "card", "flash", "anim" };
-constexpr const wchar_t* kNotifyStyleLabels[] = { L"文字弹窗 (card)", L"闪烁通知 (flash)", L"动画通知 (anim)" };
-
-constexpr const char* kTestStyles[] = { "card", "flash", "anim", "working" };
-constexpr const wchar_t* kTestStyleLabels[] = {
-    L"文字弹窗 (card)", L"闪烁通知 (flash)", L"动画通知 (anim)", L"顶部胶囊 (working)"
-};
-
-constexpr const char* kColors[] = { "blue", "green", "orange", "red", "purple", "pink" };
-constexpr const wchar_t* kColorLabels[] = {
-    L"蓝色 (blue)", L"绿色 (green)", L"橙色 (orange)", L"红色 (red)", L"紫色 (purple)", L"粉色 (pink)"
-};
-
-constexpr const char* kAllAnims[] = {
-    "water", "rest", "message", "celebrate",
-    "call", "confirm", "success", "alert", "delivery", "build",
-    "happy", "ai", "offwork", "hot", "dizzy", "coding", "idle"
-};
-constexpr const wchar_t* kAllAnimLabels[] = {
-    L"water (喝水提醒)", L"rest (起身/拉伸/充电)", L"message (消息/信封)", L"celebrate (听歌/庆祝)",
-    L"call (来电/会议)", L"confirm (审批/确认)", L"success (任务成功)", L"alert (紧急告警)",
-    L"delivery (外卖/快递)", L"build (编译/构建)",
-    L"happy (开心)", L"ai (AI打气)", L"offwork (下班)", L"hot (过热)",
-    L"dizzy (眩晕)", L"coding (搬砖)", L"idle (发呆)"
-};
 
 HINSTANCE g_hinst = nullptr;
 HWND g_hwnd = nullptr;
-HWND g_settings_hwnd = nullptr;
-HWND g_test_hwnd = nullptr;
-HFONT g_ui_font = nullptr;
 NOTIFYICONDATAW g_nid{};
 
 std::atomic<bool> g_running{true};
 std::atomic<bool> g_paused{false};
+std::atomic<unsigned> g_key_count{0};
+
+/* 实时状态（概览页与托盘面板读取） */
+std::atomic<int>  g_live_kps10{0};
+std::atomic<int>  g_live_cpu{0};
+std::atomic<bool> g_live_busy_shown{false};
+std::atomic<bool> g_live_connected{false};
+
+/* 串口线程等待事件：USB 设备插拔或配置重载时立即唤醒，取代固定 Sleep */
+HANDLE g_wake_evt = nullptr;
+void wake_serial() {
+    if (g_wake_evt) SetEvent(g_wake_evt);
+}
+
+/* 键鼠采样放在独立线程（隐藏的消息窗口），避免高回报率鼠标的 WM_INPUT 洪流占用界面线程。
+ * 只统计次数，不读取按键内容与鼠标位置。 */
+std::atomic<HWND> g_input_hwnd{nullptr};
+std::atomic<bool> g_input_enabled{false};
+constexpr UINT WM_INPUT_TOGGLE = WM_APP + 10;
+
+void register_rawinput(HWND target, bool enable) {
+    RAWINPUTDEVICE rid[2]{};
+    rid[0].usUsagePage = 0x01;
+    rid[0].usUsage = 0x06; /* 键盘 */
+    rid[1].usUsagePage = 0x01;
+    rid[1].usUsage = 0x02; /* 鼠标 */
+    for (auto& r : rid) {
+        r.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+        r.hwndTarget = enable ? target : nullptr;
+    }
+    RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
+}
+
+LRESULT CALLBACK input_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_INPUT_TOGGLE:
+        register_rawinput(hwnd, wp != 0);
+        return 0;
+    case WM_INPUT: {
+        UINT sz = 0;
+        GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+        if (sz > 0 && sz <= 256) {
+            alignas(8) BYTE buf[256];
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                const RAWINPUT* ri = reinterpret_cast<const RAWINPUT*>(buf);
+                if (ri->header.dwType == RIM_TYPEKEYBOARD && !(ri->data.keyboard.Flags & RI_KEY_BREAK)) {
+                    g_key_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (ri->header.dwType == RIM_TYPEMOUSE) {
+                    /* 鼠标统计按下与滚轮；移动每 250ms 最多计 1 次 */
+                    USHORT bf = ri->data.mouse.usButtonFlags;
+                    static ULONGLONG last_move_ms = 0;
+                    if (bf & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+                              RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_WHEEL)) {
+                        g_key_count.fetch_add(1, std::memory_order_relaxed);
+                    } else if (ri->data.mouse.lLastX != 0 || ri->data.mouse.lLastY != 0) {
+                        ULONGLONG t = GetTickCount64();
+                        if (t - last_move_ms >= 250) {
+                            last_move_ms = t;
+                            g_key_count.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void input_thread_main(HINSTANCE hinst) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = input_wnd_proc;
+    wc.hInstance = hinst;
+    wc.lpszClassName = L"AIBOXInputWnd";
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, nullptr);
+    if (!hwnd) return;
+    g_input_hwnd.store(hwnd);
+    if (g_input_enabled.load()) register_rawinput(hwnd, true);
+    MSG m{};
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    register_rawinput(hwnd, false);
+    DestroyWindow(hwnd);
+    g_input_hwnd.store(nullptr);
+}
+
+void apply_busy_rawinput(bool enable) {
+    g_input_enabled.store(enable);
+    HWND h = g_input_hwnd.load();
+    if (h) PostMessageW(h, WM_INPUT_TOGGLE, enable ? 1 : 0, 0);
+}
 std::atomic<bool> g_pc_locked{false};
 std::atomic<int>  g_screen_req{-1}; /* -1=none, 0=off, 1=on */
 std::atomic<bool> g_request_time_sync{false};
@@ -145,16 +151,13 @@ std::mutex g_ai_mtx;
 bool g_ai_pending = false;
 AiEvent g_ai_event{};
 MeetingWatcher g_meeting_watcher;
+CalendarWatcher g_calendar;
+VocabManager g_vocab;
+std::atomic<int> g_request_vocab_win{0};
 
 std::mutex g_pet_mtx;
 int g_pet_req = 0; /* 0=none, 1=switch(reset+import), 2=reset, 3=append(no reset) */
 std::string g_pet_dir;
-std::vector<std::string> g_tray_packs;
-
-struct PetPackInfo {
-    std::string name;
-    int file_count = 0;
-};
 
 std::string get_pet_packs_root() {
     return get_exe_dir() + "\\pet-packs";
@@ -295,9 +298,36 @@ void set_status(const std::string& s) {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         g_status_text = s;
     }
+    /* 宠物导入等中间状态不改变连接标志 */
+    if (s.rfind("Connected", 0) == 0 || s.rfind("PC Locked", 0) == 0) g_live_connected.store(true);
+    else if (s.rfind("Searching", 0) == 0 || s.rfind("Disconnected", 0) == 0 || s.rfind("Paused", 0) == 0) g_live_connected.store(false);
     if (g_hwnd) {
-        PostMessageW(g_hwnd, WM_APP + 2, 0, 0);
+        PostMessageW(g_hwnd, WM_APP_STATUS, 0, 0);
     }
+}
+
+void push_cfg(const AgentConfig& updated) {
+    std::string old_off_work;
+    std::string old_vocab_csv;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        old_off_work = g_cfg.off_work;
+        old_vocab_csv = g_cfg.vocab_csv;
+        g_cfg = updated;
+    }
+    save_config(g_ini_path, updated);
+    g_meeting_watcher.set_enabled(updated.meeting_enable);
+    g_calendar.configure(updated.cal_enable && updated.meeting_enable, updated.cal_url, updated.cal_lead_min);
+    apply_busy_rawinput(updated.busy_enable);
+    if (old_vocab_csv != updated.vocab_csv) {
+        std::string p = updated.vocab_csv.empty() ? VocabManager::default_csv_path(get_exe_dir()) : updated.vocab_csv;
+        g_vocab.load_csv(p);
+    }
+    g_vocab.apply_settings(updated.vocab_group_size, updated.vocab_group,
+                           updated.vocab_word_sec, updated.vocab_example_sec,
+                           updated.vocab_shuffle, updated.vocab_accent, GetTickCount64());
+    if (old_off_work != updated.off_work) g_request_time_sync.store(true); /* 下班时间随时间帧下发到设备 */
+    wake_serial();
 }
 
 std::string build_time_frame(const AgentConfig& cfg) {
@@ -353,7 +383,27 @@ void worker_loop() {
     DWORD last_mic_tick = 0;
     uint32_t water_work_sec = 0;
     uint32_t sit_work_sec = 0;
+    /* 重启 agent 不应清零提醒计时：10 分钟内重启则接着算 */
+    const std::string state_path = get_exe_dir() + "\\state.ini";
+    {
+        long long saved_at = GetPrivateProfileIntA("health", "saved_at", 0, state_path.c_str());
+        long long now_s = static_cast<long long>(std::time(nullptr));
+        if (saved_at > 0 && now_s - saved_at >= 0 && now_s - saved_at <= 900) {
+            water_work_sec = static_cast<uint32_t>(GetPrivateProfileIntA("health", "water_sec", 0, state_path.c_str()));
+            sit_work_sec = static_cast<uint32_t>(GetPrivateProfileIntA("health", "sit_sec", 0, state_path.c_str()));
+        }
+    }
+    DWORD last_state_save = 0;
+    uint32_t saved_water = water_work_sec, saved_sit = sit_work_sec;
     int offwork_warned_day = -1;
+
+    core::BusyDetector busy;
+    core::NotifyOccupancy occupancy;
+    core::Carousel carousel;
+    DWORD last_busy_tick = 0;
+    DWORD last_cpu_ms = 0;
+    DWORD retry_ms = 300; /* 连接失败的退避：300ms 起，翻倍到 2s 封顶；USB 插拔会立即唤醒 */
+    int live_cpu = 0;
 
     while (g_running.load()) {
         if (g_request_reload.exchange(false)) {
@@ -372,7 +422,7 @@ void worker_loop() {
                 link.disconnect();
             }
             set_status("Paused (COM released for flashing)");
-            Sleep(250);
+            WaitForSingleObject(g_wake_evt, 250);
             continue;
         }
 
@@ -385,6 +435,8 @@ void worker_loop() {
             set_status("Searching AIBOX (" + cfg_copy.port + ")...");
             if (link.connect(cfg_copy.port, cfg_copy.baud)) {
                 set_status("Connected: " + link.connected_port());
+                retry_ms = 300;
+                busy.reset();
                 link.send_frame(build_time_frame(cfg_copy));
                 last_time_sync = GetTickCount();
                 has_sent_sys = false;
@@ -393,9 +445,13 @@ void worker_loop() {
                 }
                 if (g_pc_locked.load()) {
                     link.send_frame("{\"t\":\"screen\",\"on\":0}");
+                } else {
+                    /* 开机/重连时盒子可能还停在上次锁屏的熄屏状态，未锁屏就主动亮屏 */
+                    link.send_frame("{\"t\":\"screen\",\"on\":1}");
                 }
             } else {
-                Sleep(1500);
+                WaitForSingleObject(g_wake_evt, retry_ms);
+                retry_ms = std::min<DWORD>(retry_ms * 2, 2000);
                 continue;
             }
         }
@@ -423,23 +479,71 @@ void worker_loop() {
             set_status("Connected: " + link.connected_port());
         }
 
+        auto forward_ai_event = [&]() {
+            AiEvent ev;
+            bool has_ai = false;
+            {
+                std::lock_guard<std::mutex> lk(g_ai_mtx);
+                if (g_ai_pending) {
+                    ev = g_ai_event;
+                    g_ai_pending = false;
+                    has_ai = true;
+                }
+            }
+            if (has_ai) {
+                if (ev.app != "Busy" && ev.state != "working") {
+                    /* 通知占屏登记：疯狂工作宠物据此让位 */
+                    if (ev.state == "idle") occupancy.clear();
+                    else occupancy.on_notification(GetTickCount64(), ev.sticky ? 3600 : (ev.dur > 0 ? ev.dur : 8));
+                }
+                std::ostringstream oss;
+                oss << "{\"t\":\"ai\",\"state\":\"" << ev.state
+                    << "\",\"app\":\"" << ev.app
+                    << "\",\"title\":\"" << ev.title
+                    << "\",\"sub\":\"" << ev.sub
+                    << "\",\"style\":\"" << (ev.style.empty() ? "card" : ev.style) << "\"";
+                if (!ev.color.empty()) oss << ",\"color\":\"" << ev.color << "\"";
+                if (!ev.anim.empty())  oss << ",\"anim\":\"" << ev.anim << "\"";
+                if (ev.dur > 0)        oss << ",\"dur\":" << ev.dur;
+                if (ev.sticky)         oss << ",\"sticky\":1";
+                oss << "}";
+                link.send_frame(oss.str());
+            }
+        };
+
         // 锁屏状态下跳过指标/天气采集，并清零喝水与久坐活跃计时（真离席不乱弹）
         if (g_pc_locked.load()) {
             water_work_sec = 0;
             sit_work_sec = 0;
             last_health_tick = now_ms;
+            /* 锁屏期间仍转发 AI 通知，设备端会据此亮屏显示 */
+            forward_ai_event();
+            busy.reset();
+            g_live_busy_shown.store(false);
             bool ok = link.poll_read([&](const std::string& json) {
                 std::lock_guard<std::mutex> lk(g_state_mtx);
                 g_last_event = json.size() > 48 ? json.substr(0, 48) + "..." : json;
             });
             if (!ok) {
                 set_status("Disconnected, retrying...");
-                Sleep(1000);
+                WaitForSingleObject(g_wake_evt, 500);
             }
             continue;
         }
 
         // 0.35 宠物包串口导入 / 恢复内置布丁猫
+        int vwin = g_request_vocab_win.exchange(0);
+        if (vwin == 1) {
+            link.send_frame("{\"t\":\"open\",\"id\":\"vocab\"}");
+            g_vocab.mark_dirty();
+        } else if (vwin == 2) {
+            link.send_frame("{\"t\":\"open\",\"id\":\"overview\"}");
+        }
+        if (g_vocab.tick(GetTickCount64(), cfg_copy.vocab_enable)) {
+            std::string vf = g_vocab.build_json_frame();
+            if (!vf.empty()) link.send_frame(vf);
+        }
+
         {
             int pet_act = 0;
             std::string pdir;
@@ -469,31 +573,55 @@ void worker_loop() {
             }
         }
 
+        // 0.36 box 页面轮播：按设置的页面与间隔依次下发 open 指令
+        {
+            std::string next_page;
+            if (carousel.tick(GetTickCount64(), cfg_copy.carousel_enable, cfg_copy.carousel_sec, cfg_copy.carousel_pages, next_page)) {
+                link.send_frame("{\"t\":\"open\",\"id\":\"" + next_page + "\"}");
+                has_sent_sys = false;
+            }
+        }
+
         // 0.4 转发本机 HTTP (127.0.0.1:18080/ai & /notify) 推送的 Copilot / Claude 状态
         {
-            AiEvent ev;
-            bool has_ai = false;
-            {
-                std::lock_guard<std::mutex> lk(g_ai_mtx);
-                if (g_ai_pending) {
-                    ev = g_ai_event;
-                    g_ai_pending = false;
-                    has_ai = true;
+            forward_ai_event();
+        }
+
+        // 0.45 疯狂工作：按键鼠键速（可叠加 CPU）让宠物自动弹出；通知优先级更高（判定逻辑见 core_logic.h）
+        {
+            uint64_t now64 = GetTickCount64();
+            bool page_sys = (cur_view == "overview" || cur_view == "monitor" || cur_view == "pet" || cur_view == "desk");
+            if (!cfg_copy.busy_enable) {
+                if (busy.shown()) link.send_frame("{\"t\":\"ai\",\"state\":\"idle\",\"app\":\"Busy\"}");
+                busy.reset();
+                g_live_busy_shown.store(false);
+            } else if (now_ms - last_busy_tick >= 1000UL) {
+                last_busy_tick = now_ms;
+                if (cfg_copy.busy_cpu > 0 && !page_sys && now_ms - last_cpu_ms >= 2000UL) {
+                    live_cpu = metrics.sample(false).cpu_pct;
+                    g_live_cpu.store(live_cpu);
+                    last_cpu_ms = now_ms;
                 }
-            }
-            if (has_ai) {
-                std::ostringstream oss;
-                oss << "{\"t\":\"ai\",\"state\":\"" << ev.state
-                    << "\",\"app\":\"" << ev.app
-                    << "\",\"title\":\"" << ev.title
-                    << "\",\"sub\":\"" << ev.sub
-                    << "\",\"style\":\"" << (ev.style.empty() ? "card" : ev.style) << "\"";
-                if (!ev.color.empty()) oss << ",\"color\":\"" << ev.color << "\"";
-                if (!ev.anim.empty())  oss << ",\"anim\":\"" << ev.anim << "\"";
-                if (ev.dur > 0)        oss << ",\"dur\":" << ev.dur;
-                if (ev.sticky)         oss << ",\"sticky\":1";
-                oss << "}";
-                link.send_frame(oss.str());
+                core::BusyParams bp;
+                bp.kps = cfg_copy.busy_kps;
+                bp.window_sec = cfg_copy.busy_window_sec;
+                bp.cpu_pct = cfg_copy.busy_cpu;
+                bp.min_show_sec = cfg_copy.busy_min_show_sec;
+                bp.exit_sec = cfg_copy.busy_exit_sec;
+                auto act = busy.tick(now64, g_key_count.load(), live_cpu, occupancy.active(now64), bp);
+                g_live_kps10.store(static_cast<int>(busy.kps() * 10 + 0.5));
+                if (act == core::BusyDetector::Action::Show) {
+                    std::ostringstream oss;
+                    oss << "{\"t\":\"ai\",\"state\":\"done\",\"app\":\"Busy\""
+                        << ",\"title\":\"疯狂工作中！\",\"sub\":\"键速 "
+                        << static_cast<int>(busy.kps() + 0.5) << " 次/秒  CPU " << live_cpu << "%\""
+                        << ",\"style\":\"anim\",\"color\":\"orange\",\"anim\":\"" << cfg_copy.busy_anim
+                        << "\",\"sticky\":1}";
+                    link.send_frame(oss.str());
+                } else if (act == core::BusyDetector::Action::Hide) {
+                    link.send_frame("{\"t\":\"ai\",\"state\":\"idle\",\"app\":\"Busy\"}");
+                }
+                g_live_busy_shown.store(busy.shown());
             }
         }
 
@@ -502,9 +630,11 @@ void worker_loop() {
             const std::string& anim  = (kind == "water") ? cfg_copy.water_anim  : cfg_copy.sit_anim;
             int dur = (kind == "water") ? cfg_copy.water_dur_sec : cfg_copy.sit_dur_sec;
             if (dur <= 0) dur = 30;
+            bool sticky = (kind == "water") ? cfg_copy.water_sticky : cfg_copy.sit_sticky;
+            occupancy.on_notification(GetTickCount64(), sticky ? 600 : dur);
             if (style == "card" || style.empty()) {
                 std::ostringstream oss;
-                oss << "{\"t\":\"health\",\"kind\":\"" << kind << "\",\"mins\":" << mins << ",\"dur\":" << dur << "}";
+                oss << "{\"t\":\"health\",\"kind\":\"" << kind << "\",\"mins\":" << mins << ",\"dur\":" << (sticky ? -1 : dur) << "}";
                 link.send_frame(oss.str());
             } else {
                 std::ostringstream oss;
@@ -514,7 +644,8 @@ void worker_loop() {
                 oss << "{\"t\":\"ai\",\"state\":\"done\",\"app\":\"Health\""
                     << ",\"title\":\"" << ttl << "\",\"sub\":\"" << sub
                     << "\",\"style\":\"" << style << "\",\"color\":\"" << col
-                    << "\",\"anim\":\"" << anim << "\",\"dur\":" << dur << "}";
+                    << "\",\"anim\":\"" << anim << "\",\"dur\":" << dur
+                    << (sticky ? ",\"sticky\":1" : "") << "}";
                 link.send_frame(oss.str());
             }
         };
@@ -571,6 +702,16 @@ void worker_loop() {
                 sit_work_sec = 0;
             }
 
+            if (now_ms - last_state_save >= 300000UL &&
+                (water_work_sec != saved_water || sit_work_sec != saved_sit)) {
+                last_state_save = now_ms;
+                saved_water = water_work_sec;
+                saved_sit = sit_work_sec;
+                WritePrivateProfileStringA("health", "water_sec", std::to_string(water_work_sec).c_str(), state_path.c_str());
+                WritePrivateProfileStringA("health", "sit_sec", std::to_string(sit_work_sec).c_str(), state_path.c_str());
+                WritePrivateProfileStringA("health", "saved_at", std::to_string(static_cast<long long>(std::time(nullptr))).c_str(), state_path.c_str());
+            }
+
             /* 下班前 N 分钟提醒（每日触发一次） */
             if (cfg_copy.off_work_warn_min > 0) {
                 int ow_h = 18, ow_m = 30;
@@ -600,6 +741,8 @@ void worker_loop() {
         bool need_net = (cur_view == "monitor");
         if (need_sys && (now_ms - last_sys_tick >= 1000UL)) {
             SysSnapshot snap = metrics.sample(need_net);
+            live_cpu = snap.cpu_pct;
+            g_live_cpu.store(live_cpu);
             LASTINPUTINFO lii{};
             lii.cbSize = sizeof(lii);
             bool user_active = GetLastInputInfo(&lii) && ((GetTickCount() - lii.dwTime) < 5000UL);
@@ -636,6 +779,18 @@ void worker_loop() {
                     sit_work_sec = 0;
                 }
             }
+            if (json.find("\"t\":\"vocab_act\"") != std::string::npos) {
+                ULONGLONG tnow = GetTickCount64();
+                if (json.find("\"a\":\"prev\"") != std::string::npos) {
+                    g_vocab.step(-1, tnow);
+                } else if (json.find("\"a\":\"next\"") != std::string::npos) {
+                    g_vocab.step(1, tnow);
+                } else if (json.find("\"a\":\"toggle\"") != std::string::npos) {
+                    g_vocab.toggle_pause(tnow);
+                }
+                std::string vf = g_vocab.build_json_frame();
+                if (!vf.empty()) link.send_frame(vf);
+            }
             if (json.find("\"t\":\"view\"") != std::string::npos) {
                 auto p = json.find("\"id\":\"");
                 if (p != std::string::npos) {
@@ -644,104 +799,18 @@ void worker_loop() {
                     if (e != std::string::npos) {
                         g_current_view = json.substr(p, e - p);
                         has_sent_sys = false; // 切回主屏时立即刷新一次
+                        if (g_current_view == "vocab") g_vocab.mark_dirty();
                     }
                 }
             }
         });
         if (!ok) {
             set_status("Disconnected, retrying...");
-            Sleep(1000);
+            WaitForSingleObject(g_wake_evt, 500);
         }
     }
 
     link.disconnect();
-}
-
-std::string get_ctrl_utf8(HWND parent, int id) {
-    wchar_t wbuf[128] = {0};
-    GetDlgItemTextW(parent, id, wbuf, ARRAYSIZE(wbuf));
-    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return "";
-    std::string out(n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-int get_ctrl_int(HWND parent, int id, int fallback) {
-    std::string s = get_ctrl_utf8(parent, id);
-    if (s.empty()) return fallback;
-    int v = std::atoi(s.c_str());
-    return v < 0 ? 0 : v;
-}
-
-void switch_settings_tab(int tab) {
-    g_settings_tab = tab;
-    for (HWND h : g_tab0_ctrls) ShowWindow(h, tab == 0 ? SW_SHOW : SW_HIDE);
-    for (HWND h : g_tab1_ctrls) ShowWindow(h, tab == 1 ? SW_SHOW : SW_HIDE);
-    if (g_settings_hwnd) {
-        EnableWindow(GetDlgItem(g_settings_hwnd, IDC_TAB_GENERAL), tab != 0);
-        EnableWindow(GetDlgItem(g_settings_hwnd, IDC_TAB_TEST), tab != 1);
-    }
-}
-
-int get_combo_idx(HWND parent, int id, int max_cnt) {
-    LRESULT idx = SendDlgItemMessageW(parent, id, CB_GETCURSEL, 0, 0);
-    if (idx < 0 || idx >= max_cnt) return 0;
-    return static_cast<int>(idx);
-}
-
-std::string get_combo_anim_val(HWND parent, int id) {
-    int idx = get_combo_idx(parent, id, static_cast<int>(g_anim_choices.size()));
-    if (idx >= 0 && idx < static_cast<int>(g_anim_choices.size())) {
-        return g_anim_choices[idx].value;
-    }
-    return "water";
-}
-
-void rebuild_anim_choices() {
-    g_anim_choices.clear();
-    for (size_t i = 0; i < ARRAYSIZE(kAllAnims); ++i) {
-        g_anim_choices.push_back({kAllAnims[i], std::wstring(kAllAnimLabels[i]) + L" [轮播]"});
-    }
-    /* 动态扫描当前激活宠物包里的所有具体动图文件（如 water_2、call_3、coding_5 等全部列出） */
-    std::string dir = resolve_pet_dir("", false);
-    std::vector<std::string> stems;
-    WIN32_FIND_DATAW ffd{};
-    HANDLE hf = FindFirstFileW(utf8_to_wide(dir + "\\*.*").c_str(), &ffd);
-    if (hf != INVALID_HANDLE_VALUE) {
-        do {
-            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            std::string fn = wide_to_utf8(ffd.cFileName);
-            auto dot = fn.find_last_of('.');
-            if (dot == std::string::npos) continue;
-            std::string ext = fn.substr(dot + 1);
-            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ext != "gif" && ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "bmp") continue;
-            std::string stem = fn.substr(0, dot);
-            for (char& c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            stems.push_back(stem);
-        } while (FindNextFileW(hf, &ffd));
-        FindClose(hf);
-    }
-    std::sort(stems.begin(), stems.end());
-    for (const auto& st : stems) {
-        bool dup = false;
-        for (const auto& c : g_anim_choices) {
-            if (c.value == st) { dup = true; break; }
-        }
-        if (!dup) {
-            g_anim_choices.push_back({st, utf8_to_wide(st + " (指定单套)")});
-        }
-    }
-}
-
-void fill_anim_combo(HWND cb, const std::string& sel) {
-    int cur_idx = 0;
-    for (size_t i = 0; i < g_anim_choices.size(); ++i) {
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g_anim_choices[i].label.c_str()));
-        if (g_anim_choices[i].value == sel) cur_idx = static_cast<int>(i);
-    }
-    SendMessageW(cb, CB_SETCURSEL, cur_idx, 0);
 }
 
 std::string sanitize_json_str(const std::string& in) {
@@ -754,482 +823,20 @@ std::string sanitize_json_str(const std::string& in) {
     return out;
 }
 
-LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case IDC_TAB_GENERAL:
-            switch_settings_tab(0);
-            return 0;
-        case IDC_TAB_TEST:
-            switch_settings_tab(1);
-            return 0;
-        case IDC_BTN_TEST_W:
-        case IDC_BTN_TEST_S: {
-            /* 实时按窗口当前选中的类型、动画与时长预览测试（无需先点保存） */
-            bool is_water = (LOWORD(wp) == IDC_BTN_TEST_W);
-            int mins = get_ctrl_int(hwnd, is_water ? IDC_EDIT_WATER : IDC_EDIT_SIT, is_water ? 30 : 45);
-            if (mins <= 0) mins = is_water ? 30 : 45;
-            int dur = get_ctrl_int(hwnd, is_water ? IDC_EDIT_W_DUR : IDC_EDIT_S_DUR, 30);
-            if (dur <= 0) dur = 30;
-            std::string style = kNotifyStyles[get_combo_idx(hwnd, is_water ? IDC_CMB_W_STYLE : IDC_CMB_S_STYLE, 3)];
-            std::string anim  = get_combo_anim_val(hwnd, is_water ? IDC_CMB_W_ANIM : IDC_CMB_S_ANIM);
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{
-                "done", "Health",
-                is_water ? "该喝口水啦！" : "起来活动一下吧！",
-                "已专注 " + std::to_string(mins) + " 分钟，休息一下~",
-                style, is_water ? "blue" : "green", anim, dur, false
-            };
-            g_ai_pending = true;
-            return 0;
-        }
-        case IDC_T_BTN_SEND: {
-            std::string style = kTestStyles[get_combo_idx(hwnd, IDC_T_CMB_STYLE, 4)];
-            std::string color = kColors[get_combo_idx(hwnd, IDC_T_CMB_COLOR, 6)];
-            std::string anim  = get_combo_anim_val(hwnd, IDC_T_CMB_ANIM);
-            std::string title = sanitize_json_str(get_ctrl_utf8(hwnd, IDC_T_EDIT_TITLE));
-            std::string sub   = sanitize_json_str(get_ctrl_utf8(hwnd, IDC_T_EDIT_SUB));
-            int dur = get_ctrl_int(hwnd, IDC_T_EDIT_DUR, 8);
-            bool sticky = (IsDlgButtonChecked(hwnd, IDC_T_CHK_STICKY) == BST_CHECKED);
-
-            std::string state = (style == "working") ? "working"
-                              : (color == "red" ? "error" : (color == "orange" ? "need_ok" : "done"));
-            {
-                std::lock_guard<std::mutex> lk(g_ai_mtx);
-                g_ai_event = AiEvent{state, "Test", title, sub, (style == "working" ? "card" : style), color, anim, dur, sticky};
-                g_ai_pending = true;
-            }
-            return 0;
-        }
-        case IDC_T_BTN_CLEAR: {
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{"idle", "Test", "", "", "card", "", "", 0, false};
-            g_ai_pending = true;
-            return 0;
-        }
-        case IDC_BTN_TEST_MC: {
-            std::string style = kNotifyStyles[get_combo_idx(hwnd, IDC_CMB_MI_STYLE, 3)];
-            std::string anim  = get_combo_anim_val(hwnd, IDC_CMB_MI_ANIM);
-            int dur = get_ctrl_int(hwnd, IDC_EDIT_MI_DUR, 30);
-            if (dur <= 0) dur = 30;
-            bool sticky = (IsDlgButtonChecked(hwnd, IDC_CHK_MI_STICK) == BST_CHECKED);
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{
-                "need_ok", "Teams", "Teams 来电/邀请测试", "同事正在语音呼叫你...",
-                style, "purple", anim, dur, sticky
-            };
-            g_ai_pending = true;
-            return 0;
-        }
-        case IDC_BTN_SAVE: {
-            AgentConfig updated;
-            {
-                std::lock_guard<std::mutex> lk(g_state_mtx);
-                updated = g_cfg;
-            }
-            updated.water_remind_min = get_ctrl_int(hwnd, IDC_EDIT_WATER, 30);
-            updated.water_style = kNotifyStyles[get_combo_idx(hwnd, IDC_CMB_W_STYLE, 3)];
-            updated.water_anim  = get_combo_anim_val(hwnd, IDC_CMB_W_ANIM);
-            updated.water_dur_sec = get_ctrl_int(hwnd, IDC_EDIT_W_DUR, 30);
-            if (updated.water_dur_sec <= 0) updated.water_dur_sec = 30;
-            updated.sit_remind_min = get_ctrl_int(hwnd, IDC_EDIT_SIT, 45);
-            updated.sit_style = kNotifyStyles[get_combo_idx(hwnd, IDC_CMB_S_STYLE, 3)];
-            updated.sit_anim  = get_combo_anim_val(hwnd, IDC_CMB_S_ANIM);
-            updated.sit_dur_sec = get_ctrl_int(hwnd, IDC_EDIT_S_DUR, 30);
-            if (updated.sit_dur_sec <= 0) updated.sit_dur_sec = 30;
-            updated.off_work_warn_min = get_ctrl_int(hwnd, IDC_EDIT_OFFWARN, 10);
-            std::string ow = get_ctrl_utf8(hwnd, IDC_EDIT_OFFWORK);
-            if (!ow.empty()) updated.off_work = ow;
-            std::string city = get_ctrl_utf8(hwnd, IDC_EDIT_CITY);
-            if (!city.empty()) updated.city = city;
-            updated.offline_mode = (IsDlgButtonChecked(hwnd, IDC_CHK_OFFLINE) == BST_CHECKED);
-            updated.meeting_enable = (IsDlgButtonChecked(hwnd, IDC_CHK_MEETING) == BST_CHECKED);
-            updated.meeting_invite_style = kNotifyStyles[get_combo_idx(hwnd, IDC_CMB_MI_STYLE, 3)];
-            updated.meeting_invite_anim  = get_combo_anim_val(hwnd, IDC_CMB_MI_ANIM);
-            updated.meeting_invite_dur   = get_ctrl_int(hwnd, IDC_EDIT_MI_DUR, 30);
-            if (updated.meeting_invite_dur <= 0) updated.meeting_invite_dur = 30;
-            updated.meeting_invite_sticky = (IsDlgButtonChecked(hwnd, IDC_CHK_MI_STICK) == BST_CHECKED);
-            updated.meeting_start_style  = kNotifyStyles[get_combo_idx(hwnd, IDC_CMB_MS_STYLE, 3)];
-            updated.meeting_start_anim   = get_combo_anim_val(hwnd, IDC_CMB_MS_ANIM);
-            updated.meeting_start_dur    = get_ctrl_int(hwnd, IDC_EDIT_MS_DUR, 30);
-            if (updated.meeting_start_dur <= 0) updated.meeting_start_dur = 30;
-            g_meeting_watcher.set_enabled(updated.meeting_enable);
-            set_autostart_enabled(IsDlgButtonChecked(hwnd, IDC_CHK_AUTOSTART) == BST_CHECKED);
-
-            save_config(g_ini_path, updated);
-            {
-                std::lock_guard<std::mutex> lk(g_state_mtx);
-                g_cfg = updated;
-            }
-            g_request_time_sync.store(true);
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        case IDC_BTN_CANCEL:
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        break;
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        g_tab0_ctrls.clear();
-        g_tab1_ctrls.clear();
-        g_settings_hwnd = nullptr;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void open_settings_window(int initial_tab = 0) {
-    if (g_settings_hwnd && IsWindow(g_settings_hwnd)) {
-        switch_settings_tab(initial_tab);
-        SetForegroundWindow(g_settings_hwnd);
-        return;
-    }
-
-    static bool reg = false;
-    if (!reg) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = settings_wnd_proc;
-        wc.hInstance = g_hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-        wc.lpszClassName = L"AIBOXSettingsWnd";
-        RegisterClassW(&wc);
-        reg = true;
-    }
-
-    if (!g_ui_font) {
-        g_ui_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    }
-
-    AgentConfig cur;
-    {
-        std::lock_guard<std::mutex> lk(g_state_mtx);
-        cur = g_cfg;
-    }
-
-    int win_w = 600, win_h = 470;
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
-
-    g_settings_hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"AIBOXSettingsWnd", L"AIBOX 伴侣设置与通知测试",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        sx, sy, win_w, win_h, nullptr, nullptr, g_hinst, nullptr);
-    if (!g_settings_hwnd) return;
-
-    g_tab0_ctrls.clear();
-    g_tab1_ctrls.clear();
-
-    auto make_ctrl = [&](int tab, const wchar_t* cls, const wchar_t* txt, DWORD style,
-                         int x, int y, int w, int h, int id) -> HWND {
-        HWND ch = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style,
-                                x, y, w, h, g_settings_hwnd,
-                                reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), g_hinst, nullptr);
-        SendMessageW(ch, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        if (tab == 0) g_tab0_ctrls.push_back(ch);
-        else if (tab == 1) g_tab1_ctrls.push_back(ch);
-        return ch;
-    };
-
-    auto fill_combo = [&](HWND cb, const wchar_t* const* labels, const char* const* vals, int cnt, const std::string& sel) {
-        int cur_idx = 0;
-        for (int i = 0; i < cnt; ++i) {
-            SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(labels[i]));
-            if (sel == vals[i]) cur_idx = i;
-        }
-        SendMessageW(cb, CB_SETCURSEL, cur_idx, 0);
-    };
-
-    /* 顶部两页切换按钮 */
-    make_ctrl(-1, L"BUTTON", L"常规与健康设置", WS_TABSTOP | BS_PUSHBUTTON, 18, 12, 160, 30, IDC_TAB_GENERAL);
-    make_ctrl(-1, L"BUTTON", L"通知测试实验室", WS_TABSTOP | BS_PUSHBUTTON, 186, 12, 160, 30, IDC_TAB_TEST);
-
-    rebuild_anim_choices();
-
-    /* ==================== Tab 0: 常规与健康设置 ==================== */
-    make_ctrl(0, L"STATIC", L"喝水(分):", 0, 16, 60, 68, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.water_remind_min)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 86, 57, 40, 24, IDC_EDIT_WATER);
-    HWND cb_ws = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 132, 57, 136, 140, IDC_CMB_W_STYLE);
-    fill_combo(cb_ws, kNotifyStyleLabels, kNotifyStyles, 3, cur.water_style);
-    HWND cb_wa = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 274, 57, 184, 260, IDC_CMB_W_ANIM);
-    fill_anim_combo(cb_wa, cur.water_anim);
-    make_ctrl(0, L"STATIC", L"时长(秒):", 0, 466, 60, 64, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.water_dur_sec)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 532, 57, 42, 24, IDC_EDIT_W_DUR);
-
-    make_ctrl(0, L"STATIC", L"久坐(分):", 0, 16, 98, 68, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.sit_remind_min)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 86, 95, 40, 24, IDC_EDIT_SIT);
-    HWND cb_ss = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 132, 95, 136, 140, IDC_CMB_S_STYLE);
-    fill_combo(cb_ss, kNotifyStyleLabels, kNotifyStyles, 3, cur.sit_style);
-    HWND cb_sa = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 274, 95, 184, 260, IDC_CMB_S_ANIM);
-    fill_anim_combo(cb_sa, cur.sit_anim);
-    make_ctrl(0, L"STATIC", L"时长(秒):", 0, 466, 98, 64, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.sit_dur_sec)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 532, 95, 42, 24, IDC_EDIT_S_DUR);
-
-    make_ctrl(0, L"STATIC", L"下班前提醒(分):", 0, 18, 138, 110, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.off_work_warn_min)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 132, 135, 60, 24, IDC_EDIT_OFFWARN);
-    make_ctrl(0, L"STATIC", L"下班时间 (HH:MM):", 0, 230, 138, 130, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(cur.off_work).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 366, 135, 146, 24, IDC_EDIT_OFFWORK);
-
-    make_ctrl(0, L"STATIC", L"天气城市代码:", 0, 18, 178, 110, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(cur.city).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 132, 175, 80, 24, IDC_EDIT_CITY);
-    make_ctrl(0, L"BUTTON", L"纯离线模式（不请求外网天气）",
-              BS_AUTOCHECKBOX | WS_TABSTOP, 230, 175, 250, 24, IDC_CHK_OFFLINE);
-    CheckDlgButton(g_settings_hwnd, IDC_CHK_OFFLINE, cur.offline_mode ? BST_CHECKED : BST_UNCHECKED);
-
-    make_ctrl(0, L"BUTTON", L"启用 Teams / 飞书 会议邀请、来电 (Call) 与开始通知（原生监听，0% 轮询）",
-              BS_AUTOCHECKBOX | WS_TABSTOP, 18, 214, 550, 24, IDC_CHK_MEETING);
-    CheckDlgButton(g_settings_hwnd, IDC_CHK_MEETING, cur.meeting_enable ? BST_CHECKED : BST_UNCHECKED);
-
-    make_ctrl(0, L"STATIC", L"来电/邀请:", 0, 16, 250, 74, 22, 0);
-    HWND cb_mis = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 94, 247, 134, 140, IDC_CMB_MI_STYLE);
-    fill_combo(cb_mis, kNotifyStyleLabels, kNotifyStyles, 3, cur.meeting_invite_style);
-    HWND cb_mia = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 234, 247, 178, 260, IDC_CMB_MI_ANIM);
-    fill_anim_combo(cb_mia, cur.meeting_invite_anim);
-    make_ctrl(0, L"STATIC", L"秒:", 0, 418, 250, 22, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.meeting_invite_dur)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 442, 247, 36, 24, IDC_EDIT_MI_DUR);
-    make_ctrl(0, L"BUTTON", L"手动取消", BS_AUTOCHECKBOX | WS_TABSTOP, 486, 247, 88, 24, IDC_CHK_MI_STICK);
-    CheckDlgButton(g_settings_hwnd, IDC_CHK_MI_STICK, cur.meeting_invite_sticky ? BST_CHECKED : BST_UNCHECKED);
-
-    make_ctrl(0, L"STATIC", L"会议开始:", 0, 16, 288, 74, 22, 0);
-    HWND cb_mss = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 94, 285, 134, 140, IDC_CMB_MS_STYLE);
-    fill_combo(cb_mss, kNotifyStyleLabels, kNotifyStyles, 3, cur.meeting_start_style);
-    HWND cb_msa = make_ctrl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 234, 285, 178, 260, IDC_CMB_MS_ANIM);
-    fill_anim_combo(cb_msa, cur.meeting_start_anim);
-    make_ctrl(0, L"STATIC", L"时长(秒):", 0, 418, 288, 64, 22, 0);
-    make_ctrl(0, L"EDIT", utf8_to_wide(std::to_string(cur.meeting_start_dur)).c_str(),
-              WS_BORDER | WS_TABSTOP | ES_NUMBER, 484, 285, 42, 24, IDC_EDIT_MS_DUR);
-
-    make_ctrl(0, L"BUTTON", L"开机静默自启（写入当前用户启动项，免管理员/UAC 权限）",
-              BS_AUTOCHECKBOX | WS_TABSTOP, 18, 324, 520, 24, IDC_CHK_AUTOSTART);
-    CheckDlgButton(g_settings_hwnd, IDC_CHK_AUTOSTART, is_autostart_enabled() ? BST_CHECKED : BST_UNCHECKED);
-
-    make_ctrl(0, L"BUTTON", L"测试喝水",   WS_TABSTOP | BS_PUSHBUTTON,    16,  372, 86,  32, IDC_BTN_TEST_W);
-    make_ctrl(0, L"BUTTON", L"测试久坐",   WS_TABSTOP | BS_PUSHBUTTON,    110, 372, 86,  32, IDC_BTN_TEST_S);
-    make_ctrl(0, L"BUTTON", L"测试来电",   WS_TABSTOP | BS_PUSHBUTTON,    204, 372, 86,  32, IDC_BTN_TEST_MC);
-    make_ctrl(0, L"BUTTON", L"保存并生效", WS_TABSTOP | BS_DEFPUSHBUTTON, 376, 372, 110, 32, IDC_BTN_SAVE);
-    make_ctrl(0, L"BUTTON", L"取消",       WS_TABSTOP | BS_PUSHBUTTON,    494, 372, 78,  32, IDC_BTN_CANCEL);
-
-    /* ==================== Tab 1: 独立通知测试页面 ==================== */
-    make_ctrl(1, L"STATIC", L"通知类型:", 0, 18, 60, 76, 22, 0);
-    HWND cb_ts = make_ctrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 100, 57, 170, 160, IDC_T_CMB_STYLE);
-    fill_combo(cb_ts, kTestStyleLabels, kTestStyles, 4, "anim");
-
-    make_ctrl(1, L"STATIC", L"配色主题:", 0, 286, 60, 72, 22, 0);
-    HWND cb_tc = make_ctrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 362, 57, 150, 180, IDC_T_CMB_COLOR);
-    fill_combo(cb_tc, kColorLabels, kColors, 6, "pink");
-
-    make_ctrl(1, L"STATIC", L"选择动画:", 0, 18, 98, 76, 22, 0);
-    HWND cb_ta = make_ctrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 100, 95, 412, 260, IDC_T_CMB_ANIM);
-    fill_anim_combo(cb_ta, "water");
-
-    make_ctrl(1, L"STATIC", L"标题文字:", 0, 18, 136, 76, 22, 0);
-    make_ctrl(1, L"EDIT", L"自定义通知测试", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 100, 133, 412, 24, IDC_T_EDIT_TITLE);
-
-    make_ctrl(1, L"STATIC", L"副标题:", 0, 18, 174, 76, 22, 0);
-    make_ctrl(1, L"EDIT", L"支持全量国标中文、闪烁与动图提醒", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 100, 171, 412, 24, IDC_T_EDIT_SUB);
-
-    make_ctrl(1, L"STATIC", L"持续秒数:", 0, 18, 214, 76, 22, 0);
-    make_ctrl(1, L"EDIT", L"30", WS_BORDER | WS_TABSTOP | ES_NUMBER, 100, 211, 60, 24, IDC_T_EDIT_DUR);
-    make_ctrl(1, L"BUTTON", L"必须手动按设备键取消 (sticky，永不超时)",
-              BS_AUTOCHECKBOX | WS_TABSTOP, 180, 211, 330, 24, IDC_T_CHK_STICKY);
-
-    make_ctrl(1, L"BUTTON", L"立即发送到 AIBOX", WS_TABSTOP | BS_DEFPUSHBUTTON, 18,  298, 180, 32, IDC_T_BTN_SEND);
-    make_ctrl(1, L"BUTTON", L"远程关闭当前通知", WS_TABSTOP | BS_PUSHBUTTON,    210, 298, 150, 32, IDC_T_BTN_CLEAR);
-    make_ctrl(1, L"BUTTON", L"关闭窗口",         WS_TABSTOP | BS_PUSHBUTTON,    424, 298, 88,  32, IDC_BTN_CANCEL);
-
-    switch_settings_tab(initial_tab);
-    SetForegroundWindow(g_settings_hwnd);
-}
-
-LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case IDC_T_BTN_SEND: {
-            std::string style = kTestStyles[get_combo_idx(hwnd, IDC_T_CMB_STYLE, 4)];
-            std::string color = kColors[get_combo_idx(hwnd, IDC_T_CMB_COLOR, 6)];
-            std::string anim  = get_combo_anim_val(hwnd, IDC_T_CMB_ANIM);
-            std::string title = sanitize_json_str(get_ctrl_utf8(hwnd, IDC_T_EDIT_TITLE));
-            std::string sub   = sanitize_json_str(get_ctrl_utf8(hwnd, IDC_T_EDIT_SUB));
-            int dur = get_ctrl_int(hwnd, IDC_T_EDIT_DUR, 30);
-            bool sticky = (IsDlgButtonChecked(hwnd, IDC_T_CHK_STICKY) == BST_CHECKED);
-            std::string state = (style == "working") ? "working"
-                              : (color == "red" ? "error" : (color == "orange" ? "need_ok" : "done"));
-            {
-                std::lock_guard<std::mutex> lk(g_ai_mtx);
-                g_ai_event = AiEvent{state, "Test", title, sub, (style == "working" ? "card" : style), color, anim, dur, sticky};
-                g_ai_pending = true;
-            }
-            return 0;
-        }
-        case IDC_T_BTN_CLEAR: {
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{"idle", "Test", "", "", "card", "", "", 0, false};
-            g_ai_pending = true;
-            return 0;
-        }
-        case IDC_BTN_CANCEL:
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        break;
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        g_test_hwnd = nullptr;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void open_test_window() {
-    if (g_test_hwnd && IsWindow(g_test_hwnd)) {
-        SetForegroundWindow(g_test_hwnd);
-        return;
-    }
-    static bool reg_t = false;
-    if (!reg_t) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = test_wnd_proc;
-        wc.hInstance = g_hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-        wc.lpszClassName = L"AIBOXTestWnd";
-        RegisterClassW(&wc);
-        reg_t = true;
-    }
-    if (!g_ui_font) {
-        g_ui_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    }
-
-    int win_w = 540, win_h = 330;
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
-
-    g_test_hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"AIBOXTestWnd", L"AIBOX 自定义测试通知",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        sx, sy, win_w, win_h, nullptr, nullptr, g_hinst, nullptr);
-    if (!g_test_hwnd) return;
-
-    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id) -> HWND {
-        HWND ch = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style,
-                                x, y, w, h, g_test_hwnd,
-                                reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), g_hinst, nullptr);
-        SendMessageW(ch, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        return ch;
-    };
-    auto fill_cb = [&](HWND cb, const wchar_t* const* labels, const char* const* vals, int cnt, const std::string& sel) {
-        int cur_idx = 0;
-        for (int i = 0; i < cnt; ++i) {
-            SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(labels[i]));
-            if (sel == vals[i]) cur_idx = i;
-        }
-        SendMessageW(cb, CB_SETCURSEL, cur_idx, 0);
-    };
-
-    mk(L"STATIC", L"通知类型:", 0, 18, 22, 76, 22, 0);
-    HWND cb_ts = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 100, 19, 170, 160, IDC_T_CMB_STYLE);
-    fill_cb(cb_ts, kTestStyleLabels, kTestStyles, 4, "anim");
-
-    mk(L"STATIC", L"配色主题:", 0, 286, 22, 72, 22, 0);
-    HWND cb_tc = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 362, 19, 150, 180, IDC_T_CMB_COLOR);
-    fill_cb(cb_tc, kColorLabels, kColors, 6, "pink");
-
-    rebuild_anim_choices();
-    mk(L"STATIC", L"选择动画:", 0, 18, 60, 76, 22, 0);
-    HWND cb_ta = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 100, 57, 412, 280, IDC_T_CMB_ANIM);
-    fill_anim_combo(cb_ta, "water");
-
-    mk(L"STATIC", L"标题文字:", 0, 18, 98, 76, 22, 0);
-    mk(L"EDIT", L"自定义通知测试", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 100, 95, 412, 24, IDC_T_EDIT_TITLE);
-
-    mk(L"STATIC", L"副标题:", 0, 18, 136, 76, 22, 0);
-    mk(L"EDIT", L"支持全量国标中文、闪烁与动图提醒", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 100, 133, 412, 24, IDC_T_EDIT_SUB);
-
-    mk(L"STATIC", L"持续秒数:", 0, 18, 176, 76, 22, 0);
-    mk(L"EDIT", L"30", WS_BORDER | WS_TABSTOP | ES_NUMBER, 100, 173, 60, 24, IDC_T_EDIT_DUR);
-    mk(L"BUTTON", L"必须手动按设备键取消 (sticky，永不超时)",
-       BS_AUTOCHECKBOX | WS_TABSTOP, 180, 173, 330, 24, IDC_T_CHK_STICKY);
-
-    mk(L"BUTTON", L"立即发送到 AIBOX", WS_TABSTOP | BS_DEFPUSHBUTTON, 18,  238, 180, 32, IDC_T_BTN_SEND);
-    mk(L"BUTTON", L"远程关闭当前通知", WS_TABSTOP | BS_PUSHBUTTON,    210, 238, 150, 32, IDC_T_BTN_CLEAR);
-    mk(L"BUTTON", L"关闭",             WS_TABSTOP | BS_PUSHBUTTON,    424, 238, 88,  32, IDC_BTN_CANCEL);
-
-    SetForegroundWindow(g_test_hwnd);
-}
-
 void show_tray_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-
     std::string status_line;
-    std::string evt_line;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        status_line = "Status: " + g_status_text;
-        evt_line = "Last RX: " + g_last_event;
+        status_line = g_status_text;
     }
-
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, ID_TRAY_STATUS, utf8_to_wide(status_line).c_str());
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, ID_TRAY_STATUS + 100, utf8_to_wide(evt_line).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"Settings... (健康/下班设置)");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_TEST, L"测试通知... (自定义弹窗/闪烁/动画)");
-
-    /* 动态多套宠物包切换子菜单（自动扫描 pet-packs/ 下的所有子目录） */
-    HMENU pack_menu = CreatePopupMenu();
-    std::string active_pack;
-    {
-        std::lock_guard<std::mutex> lk(g_state_mtx);
-        active_pack = g_cfg.pet_pack;
-    }
-    auto packs = scan_pet_packs();
-    g_tray_packs.clear();
-    for (size_t i = 0; i < packs.size() && (ID_TRAY_PACK_BASE + i) <= ID_TRAY_PACK_MAX; ++i) {
-        g_tray_packs.push_back(packs[i].name);
-        std::string label = packs[i].name + " (" + std::to_string(packs[i].file_count) + ")";
-        UINT flags = MF_STRING | (packs[i].name == active_pack ? MF_CHECKED : MF_UNCHECKED);
-        AppendMenuW(pack_menu, flags, ID_TRAY_PACK_BASE + static_cast<UINT>(i), utf8_to_wide(label).c_str());
-    }
-    if (packs.empty()) {
-        AppendMenuW(pack_menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"(No packs in pet-packs/)");
-    }
-    AppendMenuW(pack_menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(pack_menu, MF_STRING, ID_TRAY_PET_IMPORT, L"Append / Sync Current Pack (追加当前包)");
-    AppendMenuW(pack_menu, MF_STRING, ID_TRAY_PET_OPEN_DIR, L"Open pet-packs Folder... (打开目录)");
-    AppendMenuW(pack_menu, MF_STRING, ID_TRAY_PET_RESET, L"Reset Built-in Pet (还原内置猫)");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pack_menu), L"Pet Packs (切换/追加宠物动图)");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"打开设置");
+    AppendMenuW(menu, MF_STRING | (g_paused.load() ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_PAUSE, L"暂停串口（刷机模式）");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    UINT pause_flags = MF_STRING | (g_paused.load() ? MF_CHECKED : MF_UNCHECKED);
-    AppendMenuW(menu, pause_flags, ID_TRAY_PAUSE, L"Pause Serial (Flash Mode)");
-    UINT auto_flags = MF_STRING | (is_autostart_enabled() ? MF_CHECKED : MF_UNCHECKED);
-    AppendMenuW(menu, auto_flags, ID_TRAY_AUTOSTART, L"Auto-Start on Login (免UAC开机自启)");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SYNC_TIME, L"Sync Time Now");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"Reload config.ini");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
-
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
     POINT pt;
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd);
@@ -1241,92 +848,34 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TRAYICON:
         if (lp == WM_LBUTTONDBLCLK) {
-            open_settings_window();
-        } else if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) {
+            ui::open_settings(ui::PAGE_OVERVIEW);
+        } else if (lp == WM_LBUTTONUP) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ui::show_tray_panel(pt);
+        } else if (lp == WM_RBUTTONUP) {
             show_tray_menu(hwnd);
         }
         return 0;
-    case WM_APP + 2:
+    case WM_APP_STATUS:
         update_tray_tooltip();
+        return 0;
+    case WM_DEVICECHANGE:
+        /* USB 设备插拔：唤醒串口线程立即重新探测，不用等退避计时 */
+        if (wp == DBT_DEVNODES_CHANGED) wake_serial();
+        return TRUE;
+    case WM_SETTINGCHANGE:
+        if (lp && lstrcmpW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) ui::on_system_theme_changed();
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case ID_TRAY_SETTINGS:
-            open_settings_window(0);
+            ui::open_settings(ui::PAGE_OVERVIEW);
             break;
-        case ID_TRAY_OPEN_TEST:
-            open_test_window();
-            break;
-        case ID_TRAY_PET_IMPORT: {
-            std::string dir = resolve_pet_dir("", false);
-            std::lock_guard<std::mutex> lk(g_pet_mtx);
-            g_pet_req = 3; /* 追加/增量同步当前包 */
-            g_pet_dir = dir;
-            break;
-        }
-        case ID_TRAY_PET_OPEN_DIR: {
-            std::string root = get_pet_packs_root();
-            CreateDirectoryW(utf8_to_wide(root).c_str(), nullptr);
-            ShellExecuteW(nullptr, L"open", utf8_to_wide(root).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            break;
-        }
-        case ID_TRAY_PET_RESET: {
-            std::lock_guard<std::mutex> lk(g_pet_mtx);
-            g_pet_req = 2;
-            break;
-        }
-        default: {
-            UINT cmd = LOWORD(wp);
-            if (cmd >= ID_TRAY_PACK_BASE && cmd <= ID_TRAY_PACK_MAX) {
-                size_t idx = cmd - ID_TRAY_PACK_BASE;
-                if (idx < g_tray_packs.size()) {
-                    std::string dir = resolve_pet_dir(g_tray_packs[idx], true);
-                    std::lock_guard<std::mutex> lk(g_pet_mtx);
-                    g_pet_req = 1; /* 切换整套包 */
-                    g_pet_dir = dir;
-                }
-            }
-            break;
-        }
         case ID_TRAY_PAUSE:
             g_paused.store(!g_paused.load());
             break;
-        case ID_TRAY_AUTOSTART:
-            set_autostart_enabled(!is_autostart_enabled());
-            break;
-        case ID_TRAY_SYNC_TIME:
-            g_request_time_sync.store(true);
-            break;
-        case ID_TRAY_TEST_CARD: {
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{"done", "Build", "编译完成", "文字弹窗通知测试", "card", "green", "", 30, false};
-            g_ai_pending = true;
-            break;
-        }
-        case ID_TRAY_TEST_FLASH: {
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{"need_ok", "Alert", "紧急闪烁提醒", "请立即查看电脑屏幕", "flash", "red", "", 30, false};
-            g_ai_pending = true;
-            break;
-        }
-        case ID_TRAY_TEST_ANIM: {
-            std::lock_guard<std::mutex> lk(g_ai_mtx);
-            g_ai_event = AiEvent{"done", "Pet", "动画通知到达！", "播放专属动图提醒", "anim", "pink", "success", 30, false};
-            g_ai_pending = true;
-            break;
-        }
-        case ID_TRAY_TEST_WATER:
-            g_request_test_health.store(1);
-            break;
-        case ID_TRAY_TEST_SIT:
-            g_request_test_health.store(2);
-            break;
-        case ID_TRAY_RELOAD:
-            g_request_reload.store(true);
-            break;
         case ID_TRAY_EXIT:
-            if (g_settings_hwnd && IsWindow(g_settings_hwnd)) DestroyWindow(g_settings_hwnd);
-            if (g_test_hwnd && IsWindow(g_test_hwnd)) DestroyWindow(g_test_hwnd);
             DestroyWindow(hwnd);
             break;
         }
@@ -1357,10 +906,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
-} // namespace
-
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
     g_hinst = hinst;
+    g_wake_evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\AIBOX_DeskCompanion_Agent");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (mutex) CloseHandle(mutex);
@@ -1369,6 +917,15 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
 
     g_ini_path = get_exe_dir() + "\\config.ini";
     g_cfg = load_config(g_ini_path);
+    {
+        std::string vpath = g_cfg.vocab_csv.empty()
+            ? VocabManager::default_csv_path(get_exe_dir())
+            : g_cfg.vocab_csv;
+        g_vocab.load_csv(vpath);
+        g_vocab.apply_settings(g_cfg.vocab_group_size, g_cfg.vocab_group,
+                               g_cfg.vocab_word_sec, g_cfg.vocab_example_sec,
+                               g_cfg.vocab_shuffle, g_cfg.vocab_accent, GetTickCount64());
+    }
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = wnd_proc;
@@ -1380,6 +937,8 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
         0, wc.lpszClassName, L"AIBOX Agent", WS_OVERLAPPED,
         0, 0, 0, 0, nullptr, nullptr, hinst, nullptr);
     WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION);
+    g_input_enabled.store(g_cfg.busy_enable);
+    std::thread input_thread(input_thread_main, hinst);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hwnd;
@@ -1404,6 +963,36 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
             g_ai_pending = true;
         },
         [](const std::string& action, const std::string& arg) -> std::string {
+            if (action.rfind("vocab_", 0) == 0) {
+                std::string va = action.substr(6);
+                ULONGLONG tnow = GetTickCount64();
+                if (va == "open") {
+                    g_request_vocab_win.store(1);
+                    wake_serial();
+                } else if (va == "close") {
+                    g_request_vocab_win.store(2);
+                    wake_serial();
+                } else if (va == "next") {
+                    g_vocab.step(1, tnow);
+                    wake_serial();
+                } else if (va == "prev") {
+                    g_vocab.step(-1, tnow);
+                    wake_serial();
+                } else if (va == "toggle") {
+                    g_vocab.toggle_pause(tnow);
+                    wake_serial();
+                } else if (va == "group" && !arg.empty()) {
+                    int ng = std::atoi(arg.c_str());
+                    if (ng >= 1) {
+                        AgentConfig c;
+                        { std::lock_guard<std::mutex> lk(g_state_mtx); c = g_cfg; }
+                        c.vocab_group = ng;
+                        push_cfg(c);
+                    }
+                }
+                std::string f = g_vocab.build_json_frame();
+                return f.empty() ? "{\"loaded\":false}" : f;
+            }
             if (action == "list") {
                 auto packs = scan_pet_packs();
                 std::string active;
@@ -1438,7 +1027,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
         });
 
     g_meeting_watcher.set_enabled(g_cfg.meeting_enable);
-    g_meeting_watcher.start_window_hook([](const MeetingEvent& mev) {
+    auto meeting_cb = [](const MeetingEvent& mev) {
         AgentConfig cfg_snap;
         {
             std::lock_guard<std::mutex> lk(g_state_mtx);
@@ -1463,10 +1052,13 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
             g_ai_pending = true;
         } else if (mev.kind == "start") {
             int dur = cfg_snap.meeting_start_dur > 0 ? cfg_snap.meeting_start_dur : 30;
+            std::string start_sub = sanitize_json_str(mev.title);
+            if (start_sub.empty() || start_sub.find("会议已开始") != std::string::npos) start_sub = "正在会议中 · ON AIR";
+            if (start_sub.size() > 36) start_sub = start_sub.substr(0, 36);
             std::lock_guard<std::mutex> lk(g_ai_mtx);
             g_ai_event = AiEvent{
                 "done", mev.app,
-                mev.app + " 会议已开始", "正在会议中 · ON AIR",
+                mev.app + " 会议已开始", start_sub,
                 cfg_snap.meeting_start_style.empty() ? "anim" : cfg_snap.meeting_start_style,
                 col, cfg_snap.meeting_start_anim.empty() ? "call" : cfg_snap.meeting_start_anim,
                 dur, false
@@ -1477,23 +1069,31 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR, int) {
             g_ai_event = AiEvent{"idle", mev.app, "", "", "card", "", "", 0, false};
             g_ai_pending = true;
         }
-    });
+    };
+    g_meeting_watcher.start_window_hook(meeting_cb);
+    g_calendar.start(meeting_cb);
+    g_calendar.configure(g_cfg.cal_enable && g_cfg.meeting_enable, g_cfg.cal_url, g_cfg.cal_lead_min);
 
     std::thread worker(worker_loop);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (ui::pre_translate(&msg)) continue; /* 设置窗口的 Tab / Esc 等对话框按键 */
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     g_meeting_watcher.stop_window_hook();
-    http_srv.stop();
+    g_calendar.stop();
     g_running.store(false);
+    wake_serial();
     if (worker.joinable()) {
         worker.join();
     }
+    if (HWND ih = g_input_hwnd.load()) PostMessageW(ih, WM_QUIT, 0, 0);
+    if (input_thread.joinable()) input_thread.join();
 
+    CloseHandle(g_wake_evt);
     CloseHandle(mutex);
     return 0;
 }

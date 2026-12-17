@@ -15,7 +15,34 @@ cd AIBOX
 powershell -ExecutionPolicy Bypass -File scripts\setup_dev.ps1
 ```
 
-> 默认开启乐鑫国内镜像加速（`dl.espressif.cn` + 清华 PyPI）；如需直连 GitHub 可加参数 `-ChinaMirror:$false`。
+> 默认开启乐鑫工具链下载镜像（`dl.espressif.cn`）和清华 PyPI 镜像；`-ChinaMirror:$false` 可关闭这些镜像，但不会改变 GitHub 仓库的代理设置。
+
+### ESP-IDF 下载失败与脚本改动
+
+如果下载子模块时出现 `Recv failure: Connection was reset` 或 `Failed to connect to github.com:443`，说明 GitHub 网络连接失败，并非代码或编译错误。后续的指定提交下载失败信息可能是网络中断的结果，不代表提交不存在。国内工具链镜像不会自动代理 GitHub 主仓库及子模块。
+
+初始化脚本已作以下改动：
+
+- 新增可选 `-Proxy` 参数，设置当前 PowerShell 进程的 `HTTP_PROXY` 和 `HTTPS_PROXY`，不修改全局 Git 配置；`localhost` 和 `127.0.0.1` 不走代理。不传该参数时沿用已有环境设置。
+- 主仓库克隆与子模块下载分开执行。即使 `deps/esp-idf/export.ps1` 已存在，也会执行 `git submodule update --init --recursive --depth 1`，补齐未完成的子模块。
+- 子模块下载失败时停止后续工具链安装，保留已下载内容，修复网络后重跑即可，无需删除 `deps/esp-idf`。
+
+需要代理时，将下面的占位地址替换为本机可用代理，从仓库根目录继续初始化：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup_dev.ps1 -Proxy "http://<proxy-host>:<proxy-port>"
+```
+
+仅补齐子模块并检查状态，不执行工具链安装或 PC 伴侣编译：
+
+```powershell
+git -c http.proxy="http://<proxy-host>:<proxy-port>" -C deps/esp-idf submodule update --init --recursive --depth 1
+git -C deps/esp-idf submodule status --recursive
+```
+
+不需要代理时，省略 `-Proxy` 或 `-c http.proxy=...`。子模块状态每行应以空格开头；`-` 表示未初始化，`+` 表示提交与主仓库记录不一致，`U` 表示冲突。
+
+**2026-12-13 验证记录**：已成功补齐全部 25 个递归子模块，均处于主仓库记录的提交；`esp-mqtt` 已签出 `cac1552e62b0474c162547b7cce345d7cd1aecfe`。脚本语法及模拟的首次克隆、已有仓库续跑、下载失败停止分支验证通过。本次未执行后续工具链安装或编译。
 
 ---
 

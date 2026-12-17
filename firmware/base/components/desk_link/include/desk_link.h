@@ -91,6 +91,30 @@ typedef struct {
 /* 消费上位机转发的 AI 编程状态（Copilot / Claude Code / Webhook） */
 bool desk_link_take_ai_event(desk_ai_event_t *out);
 
+typedef struct {
+    bool     valid;
+    char     word[64];
+    char     phonetic[64];
+    char     meaning[144];
+    char     example_en[160];
+    char     example_cn[144];
+    uint8_t  star;        /* 1..5 */
+    uint16_t idx;         /* 组内第几个 (1..total) */
+    uint16_t total;       /* 本组总数 (通常 30) */
+    uint16_t group;       /* 当前组号 (1..groups) */
+    uint16_t groups;      /* 总组数 */
+    uint8_t  phase;       /* 0 = 单词+释义, 1 = 例句 */
+    uint16_t dur_sec;     /* 当前阶段显示时长(秒) */
+    bool     paused;      /* 是否暂停自动轮播 */
+    int64_t  rx_ms;       /* 本地收到该帧的时间戳(ms) */
+} desk_vocab_t;
+
+/* 线程安全获取最新英语单词状态与递增序号 */
+bool desk_link_get_vocab(desk_vocab_t *out, uint32_t *out_seq);
+
+/* 向上位机上报单词页按键动作（"prev" | "next" | "toggle"） */
+void desk_link_send_vocab_act(const char *act);
+
 /* 注册宠物动图包（.apf 持久化到 11MB storage 分区）串口写入回调 */
 typedef bool (*desk_apf_begin_fn_t)(int slot);
 typedef bool (*desk_apf_chunk_fn_t)(int slot, const uint8_t *data, size_t len);

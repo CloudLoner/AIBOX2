@@ -27,7 +27,7 @@
 static const char *TAG = "ui";
 
 #define HOME_BAR_H      24
-#define CONTENT_APP_CNT 6   /* 前 6 个 App (综合/时钟/天气/监控/番茄钟/小宠) 支持上下键循环切换 */
+#define CONTENT_APP_CNT 6   /* 前 6 个 App (综合/时钟/天气/监控/番茄钟/小宠) 支持上下键循环切换；单词/设置单独打开 */
 
 static lv_display_t *s_disp = NULL;
 static lv_obj_t  *s_screen = NULL;
@@ -62,6 +62,8 @@ static uint16_t         s_nanim_delays[16];
 static int              s_nanim_cnt    = 0;
 static int              s_nanim_idx    = 0;
 static uint32_t         s_nanim_acc    = 0;
+static uint32_t         s_nanim_group_ms = 0;
+static char             s_nanim_group[16] = {0};
 
 static lv_obj_t *s_rings[12];
 static int       s_tile_cnt = 0;
@@ -80,6 +82,7 @@ static int        s_rot_deg = 0;
 static int        s_cur_w = LCD_H_RES;
 static int        s_cur_h = LCD_V_RES;
 static bool       s_screen_off = false;
+static bool       s_wake_by_notify = false;
 static uint8_t    s_saved_bl = 75;
 
 bool ui_is_landscape(void) { return s_cur_w > s_cur_h; }
@@ -366,6 +369,7 @@ static const icon_style_t *find_icon_style(const char *id)
         { "monitor",  0x1E1B4B, 0x312E81, NULL             },
         { "timer",    0xFF9F0A, 0xFF5E3A, NULL             },
         { "pet",      0xF472B6, 0xA855F7, NULL             },
+        { "vocab",    0x10B981, 0x059669, NULL             },
         { "settings", 0x94A3B8, 0x64748B, LV_SYMBOL_SETTINGS },
     };
     for (size_t i = 0; i < sizeof(kStyles) / sizeof(kStyles[0]); ++i) {
@@ -570,6 +574,23 @@ static void draw_apple_app_icon(lv_obj_t *icon, const char *id, const icon_style
         lv_obj_set_style_border_width(m, 0, 0);
         lv_obj_set_style_radius(m, 2, 0);
         lv_obj_remove_flag(m, LV_OBJ_FLAG_SCROLLABLE);
+    } else if (strcmp(id, "vocab") == 0) {
+        /* 英语单词卡片图标：白色闪卡 + 醒目 Aa */
+        lv_obj_t *card = lv_obj_create(icon);
+        lv_obj_set_size(card, 34, 30);
+        lv_obj_center(card);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 0, 0);
+        lv_obj_set_style_radius(card, 8, 0);
+        lv_obj_set_style_pad_all(card, 0, 0);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *aa = lv_label_create(card);
+        lv_label_set_text(aa, "Aa");
+        lv_obj_set_style_text_font(aa, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(aa, lv_color_hex(0x059669), 0);
+        lv_obj_center(aa);
     } else {
         lv_obj_t *gl = lv_label_create(icon);
         lv_label_set_text(gl, st->glyph ? st->glyph : LV_SYMBOL_SETTINGS);
@@ -788,6 +809,8 @@ static void health_modal_close(bool send_ack)
     s_nanim_img  = NULL;
     s_nanim_frames = NULL;
     s_nanim_cnt  = 0;
+    s_nanim_group[0] = '\0';
+    s_nanim_group_ms = 0;
     pet_notify_anim_end();
 
     if (s_health_tmr) {
@@ -921,8 +944,10 @@ static void ui_show_health_alert(const char *kind, int mins, int dur_sec)
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_center(bl);
 
-    uint32_t hms = (dur_sec > 0) ? (uint32_t)dur_sec * 1000 : 30000;
-    s_health_tmr = lv_timer_create(health_modal_timeout_cb, hms, NULL);
+    if (dur_sec >= 0) {
+        uint32_t hms = (dur_sec > 0) ? (uint32_t)dur_sec * 1000 : 30000;
+        s_health_tmr = lv_timer_create(health_modal_timeout_cb, hms, NULL);
+    }
 }
 
 static void ai_pill_hide(void)
@@ -987,7 +1012,26 @@ static void notify_anim_show_frame(int fidx)
 static void notify_anim_cb(lv_timer_t *t)
 {
     (void)t;
-    if (!s_nanim_img || s_nanim_cnt <= 1) return;
+    if (!s_nanim_img) return;
+    if (s_nanim_group[0]) {
+        s_nanim_group_ms += 50;
+        if (s_nanim_group_ms >= 6000) {
+            s_nanim_group_ms = 0;
+            int slot = pet_resolve_notify_slot(s_nanim_group);
+            if (slot >= 0) {
+                /* 动画共用缓冲区，重载前解除图片引用，避免引用已释放的数据 */
+                lv_image_set_src(s_nanim_img, NULL);
+                s_nanim_frames = NULL;
+                s_nanim_cnt = 0;
+                if (pet_load_notify_anim(slot, &s_nanim_frames, s_nanim_delays, &s_nanim_cnt)) {
+                    s_nanim_idx = 0;
+                    s_nanim_acc = 0;
+                    notify_anim_show_frame(0);
+                }
+            }
+        }
+    }
+    if (s_nanim_cnt <= 1) return;
     s_nanim_acc += 50;
     if (s_nanim_acc >= s_nanim_delays[s_nanim_idx]) {
         s_nanim_acc = 0;
@@ -1036,11 +1080,17 @@ static void ui_show_ai_event(const desk_ai_event_t *ev)
     /* working：顶部灵动岛胶囊，不遮挡主时钟/监控 */
     if (strcmp(ev->state, "working") == 0) {
         ai_pill_hide();
+        uint32_t p_a = 0x4F46E5, p_b = 0x2563EB, p_sh = 0x1E3A8A;
+        if (ev->color[0]) {
+            uint32_t ct, cb, cs;
+            resolve_notify_colors(ev, &ct, &cb, &cs);
+            p_a = cb; p_b = ct; p_sh = cs;
+        }
         s_ai_pill = lv_obj_create(lv_screen_active());
         lv_obj_set_size(s_ai_pill, LV_SIZE_CONTENT, 28);
         lv_obj_align(s_ai_pill, LV_ALIGN_TOP_MID, 0, 6);
-        lv_obj_set_style_bg_color(s_ai_pill, lv_color_hex(0x4F46E5), 0);
-        lv_obj_set_style_bg_grad_color(s_ai_pill, lv_color_hex(0x2563EB), 0);
+        lv_obj_set_style_bg_color(s_ai_pill, lv_color_hex(p_a), 0);
+        lv_obj_set_style_bg_grad_color(s_ai_pill, lv_color_hex(p_b), 0);
         lv_obj_set_style_bg_grad_dir(s_ai_pill, LV_GRAD_DIR_HOR, 0);
         lv_obj_set_style_bg_opa(s_ai_pill, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(s_ai_pill, lv_color_hex(0xFFFFFF), 0);
@@ -1049,7 +1099,7 @@ static void ui_show_ai_event(const desk_ai_event_t *ev)
         lv_obj_set_style_radius(s_ai_pill, 14, 0);
         lv_obj_set_style_shadow_width(s_ai_pill, 12, 0);
         lv_obj_set_style_shadow_ofs_y(s_ai_pill, 3, 0);
-        lv_obj_set_style_shadow_color(s_ai_pill, lv_color_hex(0x1E3A8A), 0);
+        lv_obj_set_style_shadow_color(s_ai_pill,         lv_color_hex(p_sh), 0);
         lv_obj_set_style_shadow_opa(s_ai_pill, 70, 0);
         lv_obj_set_style_pad_hor(s_ai_pill, 12, 0);
         lv_obj_set_style_pad_ver(s_ai_pill, 0, 0);
@@ -1179,10 +1229,22 @@ static void ui_show_ai_event(const desk_ai_event_t *ev)
 
     /* ---------- 大类 3：启动动画通知（style="anim"） ---------- */
     if (strcmp(ev->style, "anim") == 0) {
-        int slot = pet_resolve_notify_slot(ev->anim);
+        const char *anim = ev->anim;
+        if (strlen(anim) > 3 && anim[0] >= '0' && anim[0] <= '9' &&
+            anim[1] >= '0' && anim[1] <= '9' && anim[2] == '_') anim += 3;
+        int slot = anim[0] ? pet_resolve_notify_slot(anim) : -1;
+        if (slot < 0) {
+            anim = strcmp(ev->state, "error") == 0 ? "alert" :
+                   strcmp(ev->state, "need_ok") == 0 ? "confirm" : "success";
+            slot = pet_resolve_notify_slot(anim);
+        }
         if (slot >= 0 && pet_load_notify_anim(slot, &s_nanim_frames, s_nanim_delays, &s_nanim_cnt)) {
             s_nanim_idx = 0;
             s_nanim_acc = 0;
+            s_nanim_group_ms = 0;
+            if (!strchr(anim, '_')) {
+                snprintf(s_nanim_group, sizeof(s_nanim_group), "%s", anim);
+            }
 
             s_health_modal = lv_obj_create(lv_screen_active());
             lv_obj_set_size(s_health_modal, s_cur_w, s_cur_h);
@@ -1545,6 +1607,7 @@ static void ui_task(void *arg)
         int scr_req = desk_link_take_screen_req();
         if (scr_req >= 0) {
             ui_set_screen_power(scr_req != 0);
+            s_wake_by_notify = false;
         }
 
         if (s_screen_off) {
@@ -1552,6 +1615,24 @@ static void ui_task(void *arg)
             if (wake_keys) {
                 /* 息屏状态下按任意键临时唤醒并吞掉该次按键 */
                 ui_set_screen_power(true);
+                s_wake_by_notify = false;
+            }
+            /* 息屏时收到通知（健康提醒 / AI 弹窗）则自动亮屏并显示 */
+            desk_health_alert_t off_ha;
+            if (desk_link_take_health_alert(&off_ha)) {
+                ui_set_screen_power(true);
+                s_wake_by_notify = true;
+                ui_show_health_alert(off_ha.kind, off_ha.mins, off_ha.dur);
+                continue;
+            }
+            desk_ai_event_t off_ae;
+            if (desk_link_take_ai_event(&off_ae)) {
+                if (strcmp(off_ae.state, "idle") != 0 && strcmp(off_ae.state, "working") != 0) {
+                    ui_set_screen_power(true);
+                    s_wake_by_notify = true;
+                    ui_show_ai_event(&off_ae);
+                    continue;
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(30));
             continue;
@@ -1559,6 +1640,12 @@ static void ui_task(void *arg)
 
         lv_timer_handler();
 
+        /* 因通知亮屏：通知结束后恢复主机要求的息屏状态 */
+        if (s_wake_by_notify && !s_health_modal) {
+            s_wake_by_notify = false;
+            ui_set_screen_power(false);
+            continue;
+        }
         int64_t now_ms = esp_timer_get_time() / 1000;
         int rot_req = desk_link_take_rot_req();
         if (rot_req >= 0) {

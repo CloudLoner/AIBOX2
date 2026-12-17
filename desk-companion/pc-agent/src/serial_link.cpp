@@ -143,11 +143,17 @@ bool SerialLink::connect(const std::string& port_cfg, DWORD baud) {
     }
 
     auto ports = enumerate_ports();
+    /* 优先尝试上次连通的串口，掉线后重连通常只需一次握手 */
+    if (!last_good_.empty()) {
+        std::stable_partition(ports.begin(), ports.end(),
+                              [&](const PortCandidate& p) { return p.com_name == last_good_; });
+    }
     for (const auto& p : ports) {
         if (!open_port(p.com_name, baud)) {
             continue;
         }
         if (handshake_ping(700)) {
+            last_good_ = p.com_name;
             return true;
         }
         disconnect();

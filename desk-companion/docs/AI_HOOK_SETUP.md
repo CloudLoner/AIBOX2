@@ -50,6 +50,39 @@
 
 > 若想在所有仓库全局生效，可在 VS Code 命令面板打开 **Agent Customizations / Hooks**，将上述 `preToolUse` 和 `stop` 两条命令添加到用户级 Hook 中。
 
+### 当前项目已部署配置（2026-12-14）
+
+已改为用户级全局配置，文件位于 `%USERPROFILE%\.copilot\hooks\aibox.json`（不在仓库内，对所有项目生效）：使用 Copilot 支持的事件别名 `UserPromptSubmit`、`PreToolUse`、`Stop`，分别推送工作中、工作中、完成状态。URL 显式指定 `state`，不依赖不同客户端的 stdin 字段格式。
+
+部署时请对上方简化模板的命令作以下调整（Claude 模板同样适用）：
+
+- 将 `--data-binary @-` 写成 JSON 字符串内的 `--data-binary \"@-\"`，避免 PowerShell 把裸 `@-` 解析为非法语法。
+- 添加 `--noproxy \"*\"`，确保本机通知不经过环境代理。
+- Windows 添加 `-o NUL`，Linux/macOS 添加 `-o /dev/null`，丢弃 HTTP 响应，避免 `{"ok":true}` 被当作 Hook 控制输出。
+- 保留 curl 的 1 秒超时和 Hook 的 5 秒超时。
+- **命令末尾追加 `; exit 0`**（Copilot 与 Claude 的所有 Hook 命令均适用，PowerShell / bash 通用）：`aibox-agent.exe` 未运行时 curl 会返回非零退出码（连接被拒为 7），客户端会显示 Hook 警告；追加后 Hook 始终返回成功。上方简化模板为便于阅读未带此后缀，部署时请补上。
+- 用户级 Copilot 配置示例（`windows` 字段给 Windows，`command` 字段给 Linux/macOS）：
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "Stop": [
+      {
+        "type": "command",
+        "windows": "curl.exe --noproxy \"*\" -s -m 1 -o NUL -X POST \"http://127.0.0.1:18080/ai?app=Copilot&state=done&style=anim&anim=success&color=green&dur=15\" -H \"Content-Type: application/json\" --data-binary \"@-\"; exit 0",
+        "command": "curl --noproxy \"*\" -s -m 1 -o /dev/null -X POST \"http://127.0.0.1:18080/ai?app=Copilot&state=done&style=anim&anim=success&color=green&dur=15\" -H \"Content-Type: application/json\" --data-binary @- ; exit 0",
+        "timeout": 5
+      }
+    ]
+  }
+}
+```
+
+**2026-12-14 验证（agent 未运行）**：`aibox-agent.exe` 未运行、18080 不可达时，Copilot 的 3 个事件（UserPromptSubmit / PreToolUse / Stop）与 Claude 的 5 个事件（UserPromptSubmit / PreToolUse / PermissionRequest / Notification / Stop）的实际命令退出码均为 0；去掉 `; exit 0` 后退出码为 1。
+
+配置写入后，重新开启 Copilot 会话；若未发现 Hook，可重新加载 VS Code 窗口并在 Agent Customizations / Hooks 中检查。
+
 ---
 
 ## 三、方案 B：配置 Claude Code（全局生效）
@@ -95,7 +128,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "curl.exe -s -m 1 -X POST \"http://127.0.0.1:18080/ai?app=Claude&state=done&style=anim&anim=success&color=green\" -H \"Content-Type: application/json\" --data-binary @-",
+            "command": "curl.exe -s -m 1 -X POST \"http://127.0.0.1:18080/ai?app=Claude&state=done&style=anim&anim=success&color=orange\" -H \"Content-Type: application/json\" --data-binary @-",
             "timeout": 5
           }
         ]
@@ -105,7 +138,11 @@
 }
 ```
 
-> 说明：Windows 10/11 系统自带 `curl.exe`（启动 <15ms，无黑框，超时 1 秒），即使未启动 `aibox-agent.exe` 也绝不会阻塞 Claude Code 或 Copilot。
+> 说明：Windows 10/11 系统自带 `curl.exe`；命令限制为 1 秒网络超时。所有 Hook 命令末尾均追加 `; exit 0`（Claude 模板同理，部署时请补上；本机已配置），因此伴侣未启动时 Hook 也返回成功，不产生警告；通知失败不应作为审批依据。
+
+本机部署额外配置了 `UserPromptSubmit`（立即显示工作中）与 `PermissionRequest`（审批时显示确认动画），并保留原有非 Hook 配置。修改前已在同目录保存 `settings.json.aibox-backup-<时间戳>` 备份。Claude 用户配置不进入 Git 仓库。重新开启 Claude Code 会话以载入新 Hook。
+
+**2026-12-14 验收**：通过合成 stdin 执行 Copilot 的 3 个事件和 Claude 的 5 个事件；实际命令退出码均为 0、stdout 为空，移除响应丢弃参数后接口均返回 `{"ok":true}`。测试结束已发送 `idle` 清除确认通知。此验收覆盖命令执行与本机 HTTP 接收，尚不代表新会话中的自动触发或设备屏幕视觉效果已验证。
 
 ---
 

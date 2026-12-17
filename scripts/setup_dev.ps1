@@ -11,10 +11,16 @@
 param(
     [bool]$ChinaMirror = $true,
     [switch]$SkipIdf,
-    [switch]$SkipAgentBuild
+    [switch]$SkipAgentBuild,
+    [string]$Proxy = ""
 )
 
 $ErrorActionPreference = "Stop"
+if ($Proxy) {
+    $env:HTTP_PROXY = $Proxy
+    $env:HTTPS_PROXY = $Proxy
+    $env:NO_PROXY = "localhost,127.0.0.1"
+}
 $RepoRoot   = Split-Path -Parent $PSScriptRoot
 $DepsDir    = Join-Path $RepoRoot "deps"
 $IdfDir     = Join-Path $DepsDir  "esp-idf"
@@ -72,11 +78,14 @@ if (-not $SkipIdf) {
     }
 
     if (-not (Test-Path (Join-Path $IdfDir "export.ps1"))) {
-        git clone --depth 1 --branch $IdfTag --recursive --shallow-submodules https://github.com/espressif/esp-idf.git $IdfDir
+        git clone --depth 1 --branch $IdfTag https://github.com/espressif/esp-idf.git $IdfDir
         if ($LASTEXITCODE -ne 0) { throw "ESP-IDF 克隆失败，请检查网络或代理后重试。" }
     } else {
         Write-Host "[OK] 已存在 $IdfDir，跳过克隆" -ForegroundColor Green
     }
+
+    git -C $IdfDir submodule update --init --recursive --depth 1
+    if ($LASTEXITCODE -ne 0) { throw "ESP-IDF 子模块下载失败，请检查网络或代理后重试；已下载内容会保留。" }
 
     Write-Host "`n== 3. 安装 ESP32-S3 编译工具链到 $ToolsDir ==" -ForegroundColor Cyan
     $env:IDF_PATH       = $IdfDir

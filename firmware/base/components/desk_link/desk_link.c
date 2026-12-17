@@ -7,6 +7,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -20,7 +21,7 @@
 static const char *TAG = "desk_link";
 static const char *FRAME_PREFIX = "@AIBOX:";
 #define FRAME_PREFIX_LEN 7
-#define RX_LINE_MAX      512
+#define RX_LINE_MAX      1024
 
 static SemaphoreHandle_t s_tx_mtx = NULL;
 static SemaphoreHandle_t s_state_mtx = NULL;
@@ -35,6 +36,8 @@ static bool s_health_pending = false;
 static desk_health_alert_t s_health_alert = {0};
 static bool s_ai_pending = false;
 static desk_ai_event_t s_ai_event = {0};
+static desk_vocab_t s_vocab = {0};
+static uint32_t s_vocab_seq = 0;
 static int s_apf_max_slots = 0;
 static desk_apf_begin_fn_t s_apf_begin = NULL;
 static desk_apf_chunk_fn_t s_apf_chunk = NULL;
@@ -414,6 +417,62 @@ static void handle_frame(const char *json_str)
                     xSemaphoreGive(s_state_mtx);
                 }
             }
+        } else if (strcmp(type->valuestring, "vocab") == 0) {
+            const cJSON *w   = cJSON_GetObjectItemCaseSensitive(root, "w");
+            const cJSON *phn = cJSON_GetObjectItemCaseSensitive(root, "phn");
+            const cJSON *m   = cJSON_GetObjectItemCaseSensitive(root, "m");
+            const cJSON *e   = cJSON_GetObjectItemCaseSensitive(root, "e");
+            const cJSON *ec  = cJSON_GetObjectItemCaseSensitive(root, "ec");
+            const cJSON *s   = cJSON_GetObjectItemCaseSensitive(root, "s");
+            const cJSON *idx = cJSON_GetObjectItemCaseSensitive(root, "i");
+            const cJSON *tot = cJSON_GetObjectItemCaseSensitive(root, "n");
+            const cJSON *grp = cJSON_GetObjectItemCaseSensitive(root, "g");
+            const cJSON *gt  = cJSON_GetObjectItemCaseSensitive(root, "gt");
+            const cJSON *ph  = cJSON_GetObjectItemCaseSensitive(root, "ph");
+            const cJSON *dur = cJSON_GetObjectItemCaseSensitive(root, "d");
+            const cJSON *p   = cJSON_GetObjectItemCaseSensitive(root, "p");
+            if (s_state_mtx && xSemaphoreTake(s_state_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (cJSON_IsString(w) && w->valuestring) {
+                    strncpy(s_vocab.word, w->valuestring, sizeof(s_vocab.word) - 1);
+                    s_vocab.word[sizeof(s_vocab.word) - 1] = '\0';
+                }
+                if (cJSON_IsString(phn) && phn->valuestring) {
+                    strncpy(s_vocab.phonetic, phn->valuestring, sizeof(s_vocab.phonetic) - 1);
+                    s_vocab.phonetic[sizeof(s_vocab.phonetic) - 1] = '\0';
+                } else {
+                    s_vocab.phonetic[0] = '\0';
+                }
+                if (cJSON_IsString(m) && m->valuestring) {
+                    strncpy(s_vocab.meaning, m->valuestring, sizeof(s_vocab.meaning) - 1);
+                    s_vocab.meaning[sizeof(s_vocab.meaning) - 1] = '\0';
+                } else {
+                    s_vocab.meaning[0] = '\0';
+                }
+                if (cJSON_IsString(e) && e->valuestring) {
+                    strncpy(s_vocab.example_en, e->valuestring, sizeof(s_vocab.example_en) - 1);
+                    s_vocab.example_en[sizeof(s_vocab.example_en) - 1] = '\0';
+                } else {
+                    s_vocab.example_en[0] = '\0';
+                }
+                if (cJSON_IsString(ec) && ec->valuestring) {
+                    strncpy(s_vocab.example_cn, ec->valuestring, sizeof(s_vocab.example_cn) - 1);
+                    s_vocab.example_cn[sizeof(s_vocab.example_cn) - 1] = '\0';
+                } else {
+                    s_vocab.example_cn[0] = '\0';
+                }
+                s_vocab.star    = (uint8_t)(cJSON_IsNumber(s) ? s->valueint : 1);
+                s_vocab.idx     = (uint16_t)(cJSON_IsNumber(idx) ? idx->valueint : 1);
+                s_vocab.total   = (uint16_t)(cJSON_IsNumber(tot) ? tot->valueint : 30);
+                s_vocab.group   = (uint16_t)(cJSON_IsNumber(grp) ? grp->valueint : 1);
+                s_vocab.groups  = (uint16_t)(cJSON_IsNumber(gt) ? gt->valueint : 1);
+                s_vocab.phase   = (uint8_t)(cJSON_IsNumber(ph) ? ph->valueint : 0);
+                s_vocab.dur_sec = (uint16_t)(cJSON_IsNumber(dur) && dur->valueint > 0 ? dur->valueint : 6);
+                s_vocab.paused  = cJSON_IsNumber(p) ? (p->valueint != 0) : (cJSON_IsBool(p) && cJSON_IsTrue(p));
+                s_vocab.rx_ms   = esp_timer_get_time() / 1000;
+                s_vocab.valid   = (s_vocab.word[0] != '\0');
+                s_vocab_seq++;
+                xSemaphoreGive(s_state_mtx);
+            }
         } else if (strcmp(type->valuestring, "ai") == 0) {
             const cJSON *st    = cJSON_GetObjectItemCaseSensitive(root, "state");
             const cJSON *app   = cJSON_GetObjectItemCaseSensitive(root, "app");
@@ -486,10 +545,34 @@ static void handle_frame(const char *json_str)
     cJSON_Delete(root);
 }
 
+bool desk_link_get_vocab(desk_vocab_t *out, uint32_t *out_seq)
+{
+    if (!out) return false;
+    bool valid = false;
+    if (s_state_mtx && xSemaphoreTake(s_state_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        *out = s_vocab;
+        if (out_seq) *out_seq = s_vocab_seq;
+        valid = s_vocab.valid;
+        xSemaphoreGive(s_state_mtx);
+    } else {
+        memset(out, 0, sizeof(*out));
+        if (out_seq) *out_seq = 0;
+    }
+    return valid;
+}
+
+void desk_link_send_vocab_act(const char *act)
+{
+    if (!act || !act[0]) return;
+    char payload[64];
+    snprintf(payload, sizeof(payload), "{\"t\":\"vocab_act\",\"a\":\"%s\"}", act);
+    desk_link_send_json(payload);
+}
+
 static void desk_link_rx_task(void *arg)
 {
     (void)arg;
-    char line[RX_LINE_MAX];
+    static char line[RX_LINE_MAX];
     size_t line_len = 0;
     uint8_t chunk[64];
 

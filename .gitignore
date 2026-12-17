@@ -23,6 +23,8 @@
 !/desk-companion/dist/aibox-agent.exe
 
 # 3. 临时中间素材、原图生成工作区与测试截图缓存
+/desk-companion/_pack-work/
+/desk-companion/dist/state.ini
 /desk-companion/pet-pack-v2/
 /desk-companion/dist/_character-candidates/
 /desk-companion/assets/pet_raw/
@@ -42,3 +44,6 @@ desktop.ini
 *.log
 *.tmp
 .vscode/ipch/
+
+# 本地环境笔记（不提交公司网络配置）
+/localnotes/
